@@ -1,0 +1,14 @@
+recursive-include orangecontrib *.pyx
+recursive-include orangecontrib *.py
+
+recursive-include orangecontrib/petra/oasys/widgets *.png *.svg *.ico *.jpg *.bmp
+recursive-include orangecontrib/petra/syned/widgets *.png *.svg *.ico *.jpg *.bmp
+recursive-include orangecontrib/petra/syned/data *
+recursive-include orangecontrib/petra/xoppy/widgets *.png *.svg *.ico *.jpg *.bmp
+recursive-include orangecontrib/petra/xoppy/data *
+recursive-include orangecontrib/petra/shadow4/widgets *.png *.svg *.ico *.jpg *.bmp *.txt
+recursive-include orangecontrib/petra/wofry/widgets *.png *.svg *.ico *.jpg *.bmp
+recursive-include orangecontrib/petra/srw/widgets *.png *.svg *.ico *.jpg *.bmp
+
+include README.md
+include LICENSE

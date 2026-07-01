@@ -11,19 +11,19 @@ To install the add-on as user:
 + click the button "Add more" and enter "OASYS2-PETRA-Extensions". You will see a new entry "PETRAExtensions" in the add-on list. Check it and click "OK"
 + Restart Oasys.
 
-![addon menu](https://github.com/oasys-esrf-kit/OASYS2-PETRA-Extensions/blob/main/images/image2.png "addon menu")
+![addon menu](https://github.com/oasys-petra-kit/OASYS2-PETRA-Extensions/blob/main/images/image2.png "addon menu")
 
 
 Once it is installed, it should populate the widget bar on the side.
 
-![side menu](https://github.com/oasys-esrf-kit/OASYS2-PETRA-Extensions/blob/main/images/image1.png "side menu")
+![side menu](https://github.com/oasys-petra-kit/OASYS2-PETRA-Extensions/blob/main/images/image1.png "side menu")
 
 
 ## Install as developper
 
 To install it as developper, download it from github:
 ```
-git clone  https://github.com/oasys-esrf-kit/OASYS2-PETRA-Extensions
+git clone  https://github.com/oasys-petra-kit/OASYS2-PETRA-Extensions
 cd OASYS2-PETRA-Extensions
 ```
 
