@@ -33,7 +33,7 @@
 #     pip install OASYS2-PETRA-EXTENSIONS
 #
 # Install from sources (devel):
-#     git clone https://github.com/xxxxx/OASYS2-PETRA-EXTENSIONS
+#     git clone https://github.com/martinseyrich/OASYS2-PETRA-EXTENSIONS
 #     cd OASYS2-PETRA-EXTENSIONS
 #     python -m pip install -e . --no-deps --no-binary :all:
 #
@@ -60,8 +60,8 @@ ISRELEASED = False
 DESCRIPTION = 'oasys2-petra-extensions'
 README_FILE = os.path.join(os.path.dirname(__file__), 'README.md')
 LONG_DESCRIPTION = open(README_FILE).read()
-AUTHOR = 'martin Seyrich'
-AUTHOR_EMAIL = 'xxx@xxx.com'
+AUTHOR = 'Martin Seyrich'
+AUTHOR_EMAIL = 'martin.seyrich@desy.de'
 URL = 'https://github.com/martinseyrich/OASYS2-PETRA-EXTENSIONS'
 DOWNLOAD_URL = 'https://github.com/martinseyrich/OASYS2-PETRA-EXTENSIONS'
 LICENSE = __license__
@@ -96,12 +96,12 @@ INSTALL_REQUIRES = (
 PACKAGES = find_packages(exclude=('*.tests', '*.tests.*', 'tests.*', 'tests'))
 
 PACKAGE_DATA = {
-    "orangecontrib.petra.oasys.widgets.extension":["icons/*.png", "icons/*.jpg"],
+    # "orangecontrib.petra.oasys.widgets.extension":["icons/*.png", "icons/*.jpg"],
     "orangecontrib.petra.syned.widgets.extension": ["icons/*.png", "icons/*.jpg"],
-    "orangecontrib.petra.xoppy.widgets.extension": ["icons/*.png", "icons/*.jpg"],
-    "orangecontrib.petra.shadow4.widgets.extension": ["icons/*.png", "icons/*.jpg", "miscellanea/*.txt"],
-    "orangecontrib.petra.wofry.widgets.extension":["icons/*.png", "icons/*.jpg"],
-    "orangecontrib.petra.srw.widgets.extension":["icons/*.png", "icons/*.jpg"],
+    # "orangecontrib.petra.xoppy.widgets.extension": ["icons/*.png", "icons/*.jpg"],
+    # "orangecontrib.petra.shadow4.widgets.extension": ["icons/*.png", "icons/*.jpg", "miscellanea/*.txt"],
+    # "orangecontrib.petra.wofry.widgets.extension":["icons/*.png", "icons/*.jpg"],
+    # "orangecontrib.petra.srw.widgets.extension":["icons/*.png", "icons/*.jpg"],
     }
 
 ENTRY_POINTS = {
@@ -109,12 +109,12 @@ ENTRY_POINTS = {
                         "PETRA = orangecontrib.petra",
                        ),
     'oasys2.widgets' : (
-                        "PETRA Oasys   = orangecontrib.petra.oasys.widgets.extension",
+                        # "PETRA Oasys   = orangecontrib.petra.oasys.widgets.extension",
                         "PETRA Syned   = orangecontrib.petra.syned.widgets.extension",
-                        "PETRA XOPPY   = orangecontrib.petra.xoppy.widgets.extension",
-                        "PETRA Shadow4 = orangecontrib.petra.shadow4.widgets.extension",
-                        "PETRA Wofry   = orangecontrib.petra.wofry.widgets.extension",
-                        "PETRA SRW     = orangecontrib.petra.srw.widgets.extension",
+                        # "PETRA XOPPY   = orangecontrib.petra.xoppy.widgets.extension",
+                        # "PETRA Shadow4 = orangecontrib.petra.shadow4.widgets.extension",
+                        # "PETRA Wofry   = orangecontrib.petra.wofry.widgets.extension",
+                        # "PETRA SRW     = orangecontrib.petra.srw.widgets.extension",
                         ),
     }
 

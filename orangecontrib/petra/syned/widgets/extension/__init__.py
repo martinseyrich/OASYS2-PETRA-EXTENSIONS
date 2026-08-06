@@ -4,6 +4,6 @@ DESCRIPTION = "Widgets for Oasys"
 
 BACKGROUND = "#dec0a0"
 
-ICON = "icons/petra.png"
+ICON = "icons/python_script_piv_small.png"
 
 PRIORITY = 2.89

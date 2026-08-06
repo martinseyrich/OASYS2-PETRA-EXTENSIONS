@@ -43,15 +43,15 @@ BOTH = 3
 
 class OWELETTRA2(OWWidget):
 
-    name = "Elettra 2.0 Sources"
-    description = "Syned: Elettra 2.0 ID Light Source"
-    icon = "icons/elettra_source.png"
+    name = "PETRA Sources"
+    description = "Syned: PETRA ID Light Source"
+    icon = "icons/python_script_piv_small.png"
     priority = 2.0
 
 
-    maintainer = "Juan Reyes Herrera"
-    maintainer_email = "juan.reyesherrera(@at@)elettra.eu"
-    category = "Elettra2 Syned Light Sources"
+    maintainer = "Martin Seyrich"
+    maintainer_email = "martin.seyrich(@at@)desy.de"
+    category = "PETRA Syned Light Sources"
     keywords = ["data", "file", "load", "read"]
 
     class Outputs:

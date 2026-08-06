@@ -1,5 +1,5 @@
 # OASYS2-PETRA-Extensions
-OASYS2 extensions for the PETRA
+OASYS2 extensions for PETRA
 
 This repository contains extensions to Oasys developed at PETRA. 
 
@@ -23,7 +23,7 @@ Once it is installed, it should populate the widget bar on the side.
 
 To install it as developper, download it from github:
 ```
-git clone  https://github.com/oasys-petra-kit/OASYS2-PETRA-Extensions
+git clone  https://github.com/martinseyrich/OASYS2-PETRA-Extensions
 cd OASYS2-PETRA-Extensions
 ```
 
