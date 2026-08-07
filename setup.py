@@ -91,6 +91,7 @@ INSTALL_REQUIRES = (
                     'pandas',
                     'numba',
                     "joblib",
+                    "pyyaml",
                     )
 
 PACKAGES = find_packages(exclude=('*.tests', '*.tests.*', 'tests.*', 'tests'))

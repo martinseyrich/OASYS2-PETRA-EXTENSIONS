@@ -184,120 +184,185 @@ def id_database_from_columns(columns):
 
     return database
 
-try:
-    import at  # accelerator toolbox
-    lattice_file = os.path.join(resources.package_dirname("orangecontrib.esrf.syned.data"), 'S28F_all_BM.mat')
-    AT_LATTICE = at.load_lattice(lattice_file)
-except:
-    print("at (accelerator toolbox) not available")
-    lattice_file = ""
-    AT_LATTICE = None
+#
+# Storage ring database
+#
+# The database is a dictionary {name: {parameters}}. "name" is the unique
+# identifier of the storage ring (or of one of its operation modes) and is used
+# as key everywhere in this widget. Each entry holds, in the units of syned:
+#     name               (str)   unique identifier, e.g. "PETRA III 5m"
+#     energy_in_GeV      (float) [GeV]
+#     energy_spread      (float) relative
+#     current            (float) [A]
+#     number_of_bunches  (float)
+#     sigma_h/v          (float) beam size [m]
+#     sigma_p_h/v        (float) beam divergence [rad]
+#     emittance_h/v      (float) [m.rad]
+#     beta_h/v           (float) [m]
+#     alpha_h/v          (float)
+#     eta_h/v            (float) [m]
+#     etap_h/v           (float)
+#     moment_xx, moment_xxp, moment_xpxp    (float)
+#     moment_yy, moment_yyp, moment_ypyp    (float)
+#     date, reference1..3, comment          (str) documentation only
+#
+# See the header of the yaml file for the input units and for which of the
+# quantities are mandatory.
+#
 
-def get_electron_beam_parameters_from_at(id=1, verbose=0):
-    if verbose:
-        print("Retrieving electron beam parameters at the center of the ID%02d straight section" % id)
+STORAGE_RING_NONE_LABEL = "<None>"  # first entry of the combo box: use the values typed by the user
 
-    cell_length = (AT_LATTICE.get_s_pos(at.End) / 32)[0]
+YAML_ROOT_KEY = "SRs"  # top level key of the yaml file holding the list of storage rings
 
-    ID = f'ID{id:02d}'
-    IDind = AT_LATTICE.get_uint32_index(ID)
-    s_locs = AT_LATTICE.get_s_pos(IDind)
-    if verbose:
-        print("%s s: %f m" % (ID, s_locs))
 
-    # get circumference
-    Circumference = AT_LATTICE.get_s_pos(at.End)
-    if verbose:
-        print("Circumference, Cell", Circumference, Circumference / 32)
+SIGNIFICANT_DIGITS = 7  # used to round the values written into the GUI fields
 
-    # define break locations
-    if verbose:
-        print("Lattice location s_locs: ", s_locs)
 
-    if type(s_locs) != numpy.ndarray:  # todo: not needed, remove?
-        npoints = 1 + int(Circumference[0] * 1)
-        s_locs = numpy.linspace(0.0, Circumference, npoints)[:, 0]  # all locations along lattice
+def round_significant(value, digits=SIGNIFICANT_DIGITS):
+    """Round to a number of significant digits.
 
-    npoints = s_locs.shape[0]
+    Unlike numpy.round(value, decimals) this works over the whole range of the
+    quantities used here, from emittances (~1e-11) to beta functions (~1e0):
+    rounding 1.008e-11 to 4 decimals would give 0.
+    """
+    if value is None: return None
+    # always return a plain float: numpy scalars do not belong in an Orange Setting
+    if value == 0 or not numpy.isfinite(value): return float(value)
+    return float("%.*g" % (digits, value))
 
-    # insert markers at break locations
-    r = AT_LATTICE.sbreak(break_s=list(s_locs))
 
-    # indexes of s locations
-    s_ind = r.get_uint32_index('sbreak')
+def twiss_to_moments(emittance, alpha, beta, eta, etap, energy_spread):
+    """2nd moments <u u>, <u u'>, <u' u'> of one plane from its Twiss parameters."""
+    gamma_twiss = (1.0 + alpha ** 2) / beta
 
-    # get lattice parameters with radiation
-    if verbose:
-        print('get lattice parameters')
-    r.enable_6d()
-    p0 = r.envelope_parameters()
+    uu   = beta * emittance + (eta * energy_spread) ** 2
+    uup  = -alpha * emittance + eta * etap * energy_spread ** 2
+    upup = gamma_twiss * emittance + (etap * energy_spread) ** 2
 
-    epsilonX = p0.emittances[0]
-    epsilonY = 10 * 1e-12  # tuned to this value during operation
-    delta = p0.sigma_e
+    return uu, uup, upup
 
-    # get optics
-    if verbose:
-        print('get orbit, dispersion, beta functions')
-    _, _, l = AT_LATTICE.linopt6(refpts=s_ind)
 
-    # get geometry
-    if verbose:
-        print('get geometry')
-    geom, _ = AT_LATTICE.get_geometry(refpts=s_ind)
+def moments_to_twiss(uu, uup, upup):
+    """Twiss parameters of one plane from its 2nd moments, assuming no dispersion."""
+    emittance = numpy.sqrt(max(uu * upup - uup ** 2, 0.0))
+    if emittance == 0: return 0.0, 0.0, 0.0
 
-    data = []
-    for i in range(0, npoints):
-        s = s_locs[i]
-        s0 = s_locs[i]
+    return emittance, -uup / emittance + 0.0, uu / emittance  # emittance, alpha, beta (avoid -0.0)
 
-        alpha = l[i].alpha
-        alphaX = alpha[0]
-        alphaY = alpha[1]
 
-        beta = l[i].beta
-        betaX = beta[0]
-        betaY = beta[1]
+def create_storage_ring_entry(name, energy_in_GeV, energy_spread, current,
+                              number_of_bunches=0.0,
+                              sigma_h=None, sigma_v=None, sigma_p_h=None, sigma_p_v=None,
+                              emittance_h=None, emittance_v=None,
+                              beta_h=None, beta_v=None, alpha_h=0.0, alpha_v=0.0,
+                              eta_h=0.0, eta_v=0.0, etap_h=0.0, etap_v=0.0,
+                              **documentation):
+    """Build one entry of the storage ring database, in syned units.
 
-        gammaX = (1.0 + alpha[0] * alpha[0]) / beta[0]
-        gammaY = (1.0 + alpha[1] * alpha[1]) / beta[1]
+    The beam is defined either by its sizes and divergences or by its Twiss
+    parameters; the missing set is derived here so that all the descriptions
+    (2nd moments, size/divergence, Twiss) of the entry are equivalent.
+    """
+    entry = {"name"             : name,
+             "energy_in_GeV"    : energy_in_GeV,
+             "energy_spread"    : energy_spread,
+             "current"          : current,
+             "number_of_bunches": number_of_bunches,
+             }
+    entry.update(documentation)
 
-        eta = l[i].dispersion
-        etaX = eta[0]
-        etaXp = eta[1]
-        etaY = eta[2]
-        etaYp = eta[3]
+    for plane, sigma, sigma_p, emittance, beta, alpha, eta, etap, moments in (
+            ("h", sigma_h, sigma_p_h, emittance_h, beta_h, alpha_h, eta_h, etap_h, ("xx", "xxp", "xpxp")),
+            ("v", sigma_v, sigma_p_v, emittance_v, beta_v, alpha_v, eta_v, etap_v, ("yy", "yyp", "ypyp"))):
 
-        xx = betaX * epsilonX + (etaX * delta) ** 2
-        yy = betaY * epsilonY + (etaY * delta) ** 2
-        xxp = -alphaX * epsilonX + etaX * etaXp * delta ** 2
-        yyp = -alphaY * epsilonY + etaY * etaYp * delta ** 2
-        xpxp = gammaX * epsilonX + (etaXp * delta) ** 2
-        ypyp = gammaY * epsilonY + (etaYp * delta) ** 2
+        if emittance is not None and beta is not None:  # Twiss given: derive moments and sizes
+            uu, uup, upup = twiss_to_moments(emittance, alpha, beta, eta, etap, energy_spread)
+            sigma, sigma_p = numpy.sqrt(uu), numpy.sqrt(upup)
+        elif sigma is not None and sigma_p is not None:  # sizes given: no dispersion, no correlation
+            uu, uup, upup = sigma ** 2, 0.0, sigma_p ** 2
+            emittance, alpha, beta = moments_to_twiss(uu, uup, upup)
+            eta, etap = 0.0, 0.0
+        else:
+            raise ValueError('Storage ring "%s": give either the sizes and divergences '
+                             'or the emittances and beta functions of the %s plane'
+                             % (name, "horizontal" if plane == "h" else "vertical"))
 
-        lab_x = geom[i].x
-        lab_y = geom[i].y
-        angle = geom[i].angle
+        entry["sigma_" + plane]     = sigma
+        entry["sigma_p_" + plane]   = sigma_p
+        entry["emittance_" + plane] = emittance
+        entry["beta_" + plane]      = beta
+        entry["alpha_" + plane]     = alpha
+        entry["eta_" + plane]       = eta
+        entry["etap_" + plane]      = etap
+        for key, value in zip(moments, (uu, uup, upup)): entry["moment_" + key] = value
 
-        tmp = [s0,  # 0
-               s,  # 1
-               lab_x,  # 2
-               lab_y,  # 3
-               angle,  # 4
-               alphaX,  # 5
-               alphaY,  # 6
-               betaX,  # 7
-               betaY,  # 8
-               gammaX, gammaY,  # 9,10
-               etaX, etaY, etaXp, etaYp,  # 11-14
-               xx, yy, xxp, yyp, xpxp, ypyp,  # 15-20
-               1e6 * numpy.sqrt(xx), 1e6 * numpy.sqrt(yy), 1e6 * numpy.sqrt(xpxp),  # 21-23
-               1e6 * numpy.sqrt(ypyp), numpy.sqrt(xx * xpxp), numpy.sqrt(yy * ypyp),  # 24-26
-               ]
+    return entry
 
-        data.append(tmp)
 
-    return numpy.array(data), epsilonX, epsilonY
+def storage_ring_entry_from_yaml(item):
+    """Convert one item of the yaml file (in its own units) into a database entry."""
+    get = lambda key, default=None: (default if item.get(key, None) is None else float(item[key]))
+    scale = lambda key, factor, default=None: (default if get(key) is None else factor * get(key))
+
+    return create_storage_ring_entry(
+        name              = str(item["name"]),
+        energy_in_GeV     = get("energy"),
+        energy_spread     = 1e-2 * get("energy_spread"),   # % -> relative
+        current           = 1e-3 * get("current"),         # mA -> A
+        number_of_bunches = get("number_of_bunches", 0.0),
+        sigma_h           = scale("beamsize_hor", 1e-6),   # um -> m
+        sigma_v           = scale("beamsize_ver", 1e-6),
+        sigma_p_h         = scale("divergence_hor", 1e-6), # urad -> rad
+        sigma_p_v         = scale("divergence_ver", 1e-6),
+        emittance_h       = scale("emittance_hor", 1e-12), # pm.rad -> m.rad
+        emittance_v       = scale("emittance_ver", 1e-12),
+        beta_h            = get("beta_hor"),
+        beta_v            = get("beta_ver"),
+        alpha_h           = get("alpha_hor", 0.0),
+        alpha_v           = get("alpha_ver", 0.0),
+        eta_h             = get("eta_hor", 0.0),
+        eta_v             = get("eta_ver", 0.0),
+        etap_h            = get("etap_hor", 0.0),
+        etap_v            = get("etap_ver", 0.0),
+        date              = str(item.get("date", "")),
+        reference1        = str(item.get("reference1", "")),
+        reference2        = str(item.get("reference2", "")),
+        reference3        = str(item.get("reference3", "")),
+        comment           = str(item.get("comment", "")),
+        )
+
+
+def load_storage_rings_yaml(filename):
+    """Read the yaml storage ring database and return {name: {parameters}}."""
+    try:
+        import yaml
+    except ImportError:
+        print("PyYAML not available, the storage ring database cannot be read (pip install pyyaml)")
+        return {}
+
+    try:
+        with open(filename, 'r') as f: content = yaml.safe_load(f)
+        items = content[YAML_ROOT_KEY]
+    except Exception as e:
+        print("Error reading storage ring database %s: %s" % (filename, e))
+        return {}
+
+    database = {}
+    for item in items:
+        try:
+            entry = storage_ring_entry_from_yaml(item)
+        except Exception as e:
+            print("Error in storage ring database %s: %s" % (filename, e))
+            continue
+
+        if entry["name"] in database:
+            print("Warning: duplicated storage ring name in %s: %s (keeping the first one)"
+                  % (filename, entry["name"]))
+            continue
+
+        database[entry["name"]] = entry
+
+    return database
 
 
 class OWEBS(OWWidget):
@@ -357,7 +422,6 @@ class OWEBS(OWWidget):
     electron_beam_etap_v = Setting(0.0)
 
     type_of_properties = Setting(1)
-    type_of_properties_initial_selection = type_of_properties  # this is a backup value as type_of_properties is changed by the code
 
     auto_energy = Setting(0.0)
     auto_harmonic_number = Setting(1)
@@ -368,6 +432,7 @@ class OWEBS(OWWidget):
     number_of_periods = Setting(10)
 
     ebs_id_index = Setting(0)
+    storage_ring_index = Setting(0)
     gap_mm = Setting(0.0)
 
     gap_min = Setting(5.0)
@@ -388,18 +453,23 @@ class OWEBS(OWWidget):
     # create it in nice with the ID app: /segfs/tango/bin/jsrund
     data_url = os.path.join(resources.package_dirname("orangecontrib.petra.syned.data"), 'jsrund.csv')
 
-    data_dict = {}  # {id_name: {parameters}}, see "ID database" above
+    storage_ring_url = os.path.join(resources.package_dirname("orangecontrib.petra.syned.data"), 'SRs.yaml')
+
+    data_dict = {}          # {id_name: {parameters}}, see "ID database" above
+    storage_ring_dict = {}  # {name: {parameters}}, see "Storage ring database" above
 
     def __init__(self):
 
         self.load_id_database()
+        self.load_storage_ring_database()
 
         # OLD FORMAT
         # self.data_url = "https://raw.githubusercontent.com/srio/shadow3-scripts/master/ESRF-LIGHTSOURCES-EBS/ebs_ids.json"
         # self.load_id_database_json()
 
-        # the stored index may not exist anymore if the database changed
+        # the stored indices may not exist anymore if the databases changed
         if not (0 <= self.ebs_id_index < len(self.get_id_list())): self.ebs_id_index = 0
+        if not (0 <= self.storage_ring_index < len(self.get_storage_ring_list())): self.storage_ring_index = 0
 
         self.runaction = OWAction("Send Data", self)
         self.runaction.triggered.connect(self.send_data)
@@ -452,6 +522,11 @@ class OWEBS(OWWidget):
         self.electron_beam_box = oasysgui.widgetBox(self.tab_sou, "Electron Beam/Machine Parameters", addSpace=False,
                                                     orientation="vertical")
 
+        gui.comboBox(self.electron_beam_box, self, "storage_ring_index",
+                     label="Load parameters from storage ring database: ", labelWidth=350,
+                     items=self.get_storage_ring_list(), callback=self.set_storage_ring,
+                     sendSelectedValue=False, orientation="horizontal")
+
         oasysgui.lineEdit(self.electron_beam_box, self, "electron_energy_in_GeV", "Energy [GeV]", labelWidth=260,
                           valueType=float, orientation="horizontal", callback=self.update)
         oasysgui.lineEdit(self.electron_beam_box, self, "electron_energy_spread", "Energy Spread", labelWidth=260,
@@ -461,8 +536,7 @@ class OWEBS(OWWidget):
 
         gui.comboBox(self.electron_beam_box, self, "type_of_properties", label="Electron Beam Properties",
                      labelWidth=350,
-                     items=["From 2nd Moments", "From Size/Divergence", "From Twiss papameters", "Zero emittance",
-                            "EBS (S28D 135pm H, 5pm V)", "EBS (S28D 135pm H, 10pm V)", "EBS (S28F 140pm H, 10pm V)"],
+                     items=["From 2nd Moments", "From Size/Divergence", "From Twiss parameters", "Zero emittance"],
                      callback=self.update_electron_beam,
                      sendSelectedValue=False, orientation="horizontal")
 
@@ -694,107 +768,75 @@ class OWEBS(OWWidget):
         congruence.checkStrictlyPositiveNumber(self.period_length, "Period Length")
         congruence.checkStrictlyPositiveNumber(self.number_of_periods, "Number of Periods")
 
-    def set_ebs_electron_beam_S28D_5pmV(self):
-        self.type_of_properties = 1
-        self.electron_beam_size_h = 30.1836e-6
-        self.electron_beam_size_v = 3.63641e-6
-        self.electron_beam_divergence_h = 4.36821e-6
-        self.electron_beam_divergence_v = 1.37498e-6
+    #
+    # access to the storage ring database
+    #
+    def get_storage_ring_list(self):
+        # labels shown in the combo box. <None> is added at the beginning
+        return [STORAGE_RING_NONE_LABEL] + list(self.storage_ring_dict.keys())
 
-        eb = self.get_electron_beam()
+    def current_storage_ring_name(self):
+        names = self.get_storage_ring_list()
+        if 0 < self.storage_ring_index < len(names): return names[self.storage_ring_index]
+        return None
 
-        moment_xx, moment_xxp, moment_xpxp, moment_yy, moment_yyp, moment_ypyp = eb.get_moments_all()
-        self.moment_xx = moment_xx
-        self.moment_yy = moment_yy
-        self.moment_xxp = moment_xxp
-        self.moment_yyp = moment_yyp
-        self.moment_xpxp = moment_xpxp
-        self.moment_ypyp = moment_ypyp
+    def current_storage_ring(self):
+        name = self.current_storage_ring_name()
+        return None if name is None else self.storage_ring_dict[name]
 
-        ex, ax, bx, ey, ay, by = eb.get_twiss_no_dispersion_all()
-        self.electron_beam_beta_h = bx
-        self.electron_beam_beta_v = by
-        self.electron_beam_alpha_h = ax
-        self.electron_beam_alpha_v = ay
-        self.electron_beam_eta_h = ex
-        self.electron_beam_eta_v = ey
-        self.electron_beam_etap_h = 0.0
-        self.electron_beam_etap_v = 0.0
-        self.electron_beam_emittance_h = 1.3166e-10
-        self.electron_beam_emittance_v = 5e-12
+    def set_storage_ring(self):
+        self.set_electron_beam_from_storage_ring()
+        self.set_visible()
+        self.update()
 
-    def set_ebs_electron_beam_S28D_10pmV(self):
-        self.type_of_properties = 1
-        self.electron_beam_size_h = 30.1836e-6
-        self.electron_beam_size_v = 5.14266e-06  # 3.63641e-6
-        self.electron_beam_divergence_h = 4.36821e-6
-        self.electron_beam_divergence_v = 1.94452e-06  # 1.37498e-6
+    def set_electron_beam_from_storage_ring(self):
+        """Copy the parameters of the selected storage ring into the GUI fields."""
+        entry = self.current_storage_ring()
+        if entry is None: return  # <None>: keep the values typed by the user
 
-        eb = self.get_electron_beam()
+        # the database keeps the full precision, the GUI fields show rounded values
+        value = lambda key: round_significant(entry[key])
 
-        moment_xx, moment_xxp, moment_xpxp, moment_yy, moment_yyp, moment_ypyp = eb.get_moments_all()
-        self.moment_xx = moment_xx
-        self.moment_yy = moment_yy
-        self.moment_xxp = moment_xxp
-        self.moment_yyp = moment_yyp
-        self.moment_xpxp = moment_xpxp
-        self.moment_ypyp = moment_ypyp
+        self.electron_energy_in_GeV = value("energy_in_GeV")
+        self.electron_energy_spread = value("energy_spread")
+        self.ring_current = value("current")
+        self.number_of_bunches = entry["number_of_bunches"]
 
-        ex, ax, bx, ey, ay, by = eb.get_twiss_no_dispersion_all()
-        self.electron_beam_beta_h = bx
-        self.electron_beam_beta_v = by
-        self.electron_beam_alpha_h = ax
-        self.electron_beam_alpha_v = ay
-        self.electron_beam_eta_h = ex
-        self.electron_beam_eta_v = ey
-        self.electron_beam_etap_h = 0.0
-        self.electron_beam_etap_v = 0.0
-        self.electron_beam_emittance_h = 1.3166e-10
-        self.electron_beam_emittance_v = 10e-12
+        # the three descriptions are equivalent, so all the fields are filled and
+        # the user is free to switch between them
+        self.moment_xx = value("moment_xx")
+        self.moment_xxp = value("moment_xxp")
+        self.moment_xpxp = value("moment_xpxp")
+        self.moment_yy = value("moment_yy")
+        self.moment_yyp = value("moment_yyp")
+        self.moment_ypyp = value("moment_ypyp")
+
+        self.electron_beam_size_h = value("sigma_h")
+        self.electron_beam_size_v = value("sigma_v")
+        self.electron_beam_divergence_h = value("sigma_p_h")
+        self.electron_beam_divergence_v = value("sigma_p_v")
+
+        self.electron_beam_emittance_h = value("emittance_h")
+        self.electron_beam_emittance_v = value("emittance_v")
+        self.electron_beam_beta_h = value("beta_h")
+        self.electron_beam_beta_v = value("beta_v")
+        self.electron_beam_alpha_h = value("alpha_h")
+        self.electron_beam_alpha_v = value("alpha_v")
+        self.electron_beam_eta_h = value("eta_h")
+        self.electron_beam_eta_v = value("eta_v")
+        self.electron_beam_etap_h = value("etap_h")
+        self.electron_beam_etap_v = value("etap_v")
+
+        # dispersion can only be described by the Twiss parameters
+        has_dispersion = any(entry[key] != 0.0 for key in ("eta_h", "eta_v", "etap_h", "etap_v"))
+        self.type_of_properties = 2 if has_dispersion else 1
 
     def get_id_number(self):
         entry = self.current_id()
         if entry is None: return 1  # this is by convention, zero would give errors
         return entry["straight_section"]
 
-    def set_ebs_electron_beam_S28F(self):
-        self.type_of_properties = 1
-
-        data, epsilonX, epsilonY = get_electron_beam_parameters_from_at(id=self.get_id_number())
-
-        self.electron_beam_size_h = numpy.round(1e-6 * data[0, 21], 11)
-        self.electron_beam_size_v = numpy.round(1e-6 * data[0, 22], 11)
-        self.electron_beam_divergence_h = numpy.round(1e-6 * data[0, 23], 11)
-        self.electron_beam_divergence_v = numpy.round(1e-6 * data[0, 24], 11)
-
-        self.moment_xx = data[0, 15]
-        self.moment_yy = data[0, 16]
-        self.moment_xxp = data[0, 17]
-        self.moment_yyp = data[0, 18]
-        self.moment_xpxp = data[0, 19]
-        self.moment_ypyp = data[0, 20]
-
-        self.electron_beam_beta_h = data[0, 7]
-        self.electron_beam_beta_v = data[0, 8]
-        self.electron_beam_alpha_h = data[0, 5]
-        self.electron_beam_alpha_v = data[0, 6]
-        self.electron_beam_eta_h = data[0, 11]
-        self.electron_beam_eta_v = data[0, 12]
-        self.electron_beam_etap_h = data[0, 13]
-        self.electron_beam_etap_v = data[0, 14]
-        self.electron_beam_emittance_h = epsilonX
-        self.electron_beam_emittance_v = epsilonY
-
     def update_electron_beam(self):
-        self.type_of_properties_initial_selection = self.type_of_properties
-
-        if self.type_of_properties_initial_selection == 4:
-            self.set_ebs_electron_beam_S28D_5pmV()  # will change self.type_of_properties
-        elif self.type_of_properties_initial_selection == 5:
-            self.set_ebs_electron_beam_S28D_10pmV()  # will change self.type_of_properties
-        elif self.type_of_properties_initial_selection == 6:
-            self.set_ebs_electron_beam_S28F()  # will change self.type_of_properties
-
         self.set_visible()
         self.update()
 
@@ -812,14 +854,14 @@ class OWEBS(OWWidget):
         gamma = self.gamma()
 
         info_parameters = {
-            "electron_energy_in_GeV": self.electron_energy_in_GeV,
+            "electron_energy_in_GeV": "%g" % self.electron_energy_in_GeV,
             "gamma": "%8.3f" % self.gamma(),
             "ring_current": "%4.3f " % syned_electron_beam.current(),
-            "K_horizontal": syned_undulator.K_horizontal(),
-            "K_vertical": syned_undulator.K_vertical(),
-            "period_length": syned_undulator.period_length(),
-            "number_of_periods": syned_undulator.number_of_periods(),
-            "undulator_length": syned_undulator.length(),
+            "K_horizontal": "%.4f" % syned_undulator.K_horizontal(),
+            "K_vertical": "%.4f" % syned_undulator.K_vertical(),
+            "period_length": "%g" % syned_undulator.period_length(),
+            "number_of_periods": "%g" % syned_undulator.number_of_periods(),
+            "undulator_length": "%.4f" % syned_undulator.length(),
             "resonance_energy": "%6.3f" % syned_undulator.resonance_energy(gamma, harmonic=1),
             "resonance_energy3": "%6.3f" % syned_undulator.resonance_energy(gamma, harmonic=3),
             "resonance_energy5": "%6.3f" % syned_undulator.resonance_energy(gamma, harmonic=5),
@@ -848,6 +890,7 @@ class OWEBS(OWWidget):
             "CF_v": "%4.3f" % syned_undulator.approximated_coherent_fraction_vertical(syned_electron_beam, harmonic=1),
             "CF": "%4.3f" % syned_undulator.approximated_coherent_fraction(syned_electron_beam, harmonic=1),
             "url": self.data_url,
+            "storage_ring_url": self.storage_ring_url,
             "id": self.current_id_label(),
             "gap": "%4.3f" % self.calculate_gap_from_K(),
         }
@@ -859,25 +902,24 @@ class OWEBS(OWWidget):
         # self.tabs[0].setText(self.info_template().format_map(info_parameters))
 
     def info_electron_beam(self):
+        entry = self.current_storage_ring()
+
         txt = "\n"
         txt += "================ electron parameters ===========\n"
-        if self.type_of_properties == 0:
-            txt += "from user 2nd Moments\n"
-        elif self.type_of_properties == 3:
-            txt += "from user Twiss Parameters\n"
-        elif self.type_of_properties == 4:
-            txt += "Zero emittance "
-        else:
-            txt += "from Size/Divergence "
-            if self.type_of_properties_initial_selection == 4:
-                txt += "(retrieved from S28D with V emittance 5 pm: \n"
-            elif self.type_of_properties_initial_selection == 5:
-                txt += "(retrieved from S28D with vertical emittance 10 pm: \n"
-            elif self.type_of_properties_initial_selection == 6:
-                txt += "(retrieved from S28F for ID%02d): \n" % (self.get_id_number())
-            else:
-                txt += ": \n"
+        txt += "storage ring: %s\n" % (STORAGE_RING_NONE_LABEL if entry is None else entry["name"])
+        if entry is not None and entry.get("comment", ""):
+            txt += "              %s\n" % entry["comment"]
 
+        if self.type_of_properties == 0:
+            txt += "defined by the 2nd Moments\n"
+        elif self.type_of_properties == 2:
+            txt += "defined by the Twiss parameters\n"
+        elif self.type_of_properties == 3:
+            txt += "zero emittance\n"
+        else:
+            txt += "defined by the Size/Divergence\n"
+
+        if self.type_of_properties != 3:
             txt += "sigma x: %5.2f um\n" % (1e6 * self.electron_beam_size_h)
             txt += "sigma y: %5.2f um\n" % (1e6 * self.electron_beam_size_v)
             txt += "sigma xp: %5.2f urad\n" % (1e6 * self.electron_beam_divergence_h)
@@ -890,6 +932,7 @@ class OWEBS(OWWidget):
         return self.info_electron_beam() + \
                """
                ID data url: {url}
+               storage ring data url: {storage_ring_url}
                id_name: {id}
                
                ================ input parameters ===========
@@ -988,7 +1031,7 @@ class OWEBS(OWWidget):
 
         self.K_horizontal = 0.0
         self.K_vertical = numpy.round(entry["Kmax"], 4)
-        self.period_length = numpy.round(entry["id_period"], 4)
+        self.period_length = round_significant(entry["id_period"])
         self.number_of_periods = numpy.round(entry["id_length"] / self.period_length, 3)
 
     def populate_gap_parametrization(self):
@@ -1038,9 +1081,6 @@ class OWEBS(OWWidget):
         self.update()
 
     def set_id(self):
-        if self.type_of_properties_initial_selection == 6:
-            self.set_ebs_electron_beam_S28F()
-
         entry = self.current_id()
         if entry is not None:
             self.populate_gap_parametrization()
@@ -1430,6 +1470,9 @@ plot(gap_mm, p_dens_peak, title="Power density peak at screen vs Gap", xtitle="G
 
     def load_id_database(self):
         self.data_dict = load_id_database_csv(self.data_url)
+
+    def load_storage_ring_database(self):
+        self.storage_ring_dict = load_storage_rings_yaml(self.storage_ring_url)
 
     # OLD data format (json file holding a dictionary of parallel lists)
     def load_id_database_json(self):
