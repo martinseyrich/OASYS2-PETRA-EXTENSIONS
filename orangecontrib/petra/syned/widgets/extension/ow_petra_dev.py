@@ -384,16 +384,16 @@ class OWEBS(OWWidget):
     want_main_area = 1
 
     MAX_WIDTH = 1320
-    MAX_HEIGHT = 700
+    MAX_HEIGHT = 790  # fits a 1080p screen: min(available_height * 0.95, MAX_HEIGHT)
 
     IMAGE_WIDTH = 860
-    IMAGE_HEIGHT = 645
+    IMAGE_HEIGHT = MAX_HEIGHT - 55
 
-    CONTROL_AREA_WIDTH = 405
-    TABS_AREA_HEIGHT = 650
-
-    TABS_AREA_HEIGHT = 625
     CONTROL_AREA_WIDTH = 450
+    # the control area is inside a scroll area: anything above the height of its
+    # viewport (the window minus the button row, the status bar and the margins,
+    # i.e. about 110 px) shows a scroll bar even if the content itself fits
+    TABS_AREA_HEIGHT = MAX_HEIGHT - 110
 
     electron_energy_in_GeV = Setting(6.0)
     electron_energy_spread = Setting(0.001)
@@ -531,7 +531,11 @@ class OWEBS(OWWidget):
                                                items=self.get_storage_ring_list(), callback=self.set_storage_ring,
                                                sendSelectedValue=False, orientation="horizontal")
 
-        gui.checkBox(self.electron_beam_box, self, "show_only_filtered_storage_rings",
+        # the checkbox is pushed to the right, so that it sits under the combo box it filters
+        storage_ring_filter_box = oasysgui.widgetBox(self.electron_beam_box, "", addSpace=False,
+                                                     orientation="horizontal")
+        storage_ring_filter_box.layout().addStretch()
+        gui.checkBox(storage_ring_filter_box, self, "show_only_filtered_storage_rings",
                      "Show only %s" % STORAGE_RING_FILTER_KEYWORD,
                      callback=self.set_storage_ring_filter)
 
@@ -549,7 +553,7 @@ class OWEBS(OWWidget):
                      sendSelectedValue=False, orientation="horizontal")
 
         self.left_box_2_1 = oasysgui.widgetBox(self.electron_beam_box, "", addSpace=False, orientation="vertical",
-                                               height=150)
+                                               height=163)
         tmp0 = oasysgui.widgetBox(self.left_box_2_1, "", addSpace=False, orientation="horizontal")
         tmp1 = oasysgui.widgetBox(tmp0, "", addSpace=False, orientation="vertical")
         tmp2 = oasysgui.widgetBox(tmp0, "", addSpace=False, orientation="vertical")
@@ -571,7 +575,7 @@ class OWEBS(OWWidget):
         lbl.setStyleSheet("color: darkblue; font-weight: bold;")
 
         self.left_box_2_2 = oasysgui.widgetBox(self.electron_beam_box, "", addSpace=False, orientation="vertical",
-                                               height=150)
+                                               height=163)
 
         oasysgui.lineEdit(self.left_box_2_2, self, "electron_beam_size_h", "Horizontal Beam Size \u03c3x [m]",
                           labelWidth=260, valueType=float, orientation="horizontal", callback=self.update)
@@ -588,7 +592,7 @@ class OWEBS(OWWidget):
         lbl.setStyleSheet("color: darkblue; font-weight: bold;")
 
         self.left_box_2_3 = oasysgui.widgetBox(self.electron_beam_box, "", addSpace=False, orientation="horizontal",
-                                               height=150)
+                                               height=163)
         self.left_box_2_3_l = oasysgui.widgetBox(self.left_box_2_3, "", addSpace=False, orientation="vertical")
         self.left_box_2_3_r = oasysgui.widgetBox(self.left_box_2_3, "", addSpace=False, orientation="vertical")
         oasysgui.lineEdit(self.left_box_2_3_l, self, "electron_beam_emittance_h", "\u03B5x [m.rad]", labelWidth=75,
