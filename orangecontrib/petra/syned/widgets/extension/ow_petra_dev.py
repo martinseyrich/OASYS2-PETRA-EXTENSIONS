@@ -212,6 +212,8 @@ def id_database_from_columns(columns):
 
 STORAGE_RING_NONE_LABEL = "<None>"  # first entry of the combo box: use the values typed by the user
 
+STORAGE_RING_FILTER_KEYWORD = "PETRA"  # keyword of the "Show only ..." checkbox of the combo box
+
 YAML_ROOT_KEY = "SRs"  # top level key of the yaml file holding the list of storage rings
 
 
@@ -432,7 +434,9 @@ class OWEBS(OWWidget):
     number_of_periods = Setting(10)
 
     ebs_id_index = Setting(0)
-    storage_ring_index = Setting(0)
+    storage_ring_index = Setting(0)   # position in the combo box, depends on the filter
+    storage_ring_name = Setting("")    # unique identifier of the selected ring, "" = <None>
+    show_only_filtered_storage_rings = Setting(0)
     gap_mm = Setting(0.0)
 
     gap_min = Setting(5.0)
@@ -469,7 +473,7 @@ class OWEBS(OWWidget):
 
         # the stored indices may not exist anymore if the databases changed
         if not (0 <= self.ebs_id_index < len(self.get_id_list())): self.ebs_id_index = 0
-        if not (0 <= self.storage_ring_index < len(self.get_storage_ring_list())): self.storage_ring_index = 0
+        self.storage_ring_index = self.get_storage_ring_index(self.storage_ring_name)
 
         self.runaction = OWAction("Send Data", self)
         self.runaction.triggered.connect(self.send_data)
@@ -522,10 +526,14 @@ class OWEBS(OWWidget):
         self.electron_beam_box = oasysgui.widgetBox(self.tab_sou, "Electron Beam/Machine Parameters", addSpace=False,
                                                     orientation="vertical")
 
-        gui.comboBox(self.electron_beam_box, self, "storage_ring_index",
-                     label="Load parameters from storage ring database: ", labelWidth=350,
-                     items=self.get_storage_ring_list(), callback=self.set_storage_ring,
-                     sendSelectedValue=False, orientation="horizontal")
+        self.storage_ring_combo = gui.comboBox(self.electron_beam_box, self, "storage_ring_index",
+                                               label="Load parameters from storage ring database: ", labelWidth=350,
+                                               items=self.get_storage_ring_list(), callback=self.set_storage_ring,
+                                               sendSelectedValue=False, orientation="horizontal")
+
+        gui.checkBox(self.electron_beam_box, self, "show_only_filtered_storage_rings",
+                     "Show only %s" % STORAGE_RING_FILTER_KEYWORD,
+                     callback=self.set_storage_ring_filter)
 
         oasysgui.lineEdit(self.electron_beam_box, self, "electron_energy_in_GeV", "Energy [GeV]", labelWidth=260,
                           valueType=float, orientation="horizontal", callback=self.update)
@@ -771,9 +779,39 @@ class OWEBS(OWWidget):
     #
     # access to the storage ring database
     #
+    def get_storage_ring_names(self):
+        # database keys, filtered by the "Show only ..." checkbox. The filter is
+        # only a convenience for the combo box: the database always holds them all
+        names = list(self.storage_ring_dict.keys())
+        if self.show_only_filtered_storage_rings:
+            names = [name for name in names if STORAGE_RING_FILTER_KEYWORD.lower() in name.lower()]
+
+        return names
+
     def get_storage_ring_list(self):
         # labels shown in the combo box. <None> is added at the beginning
-        return [STORAGE_RING_NONE_LABEL] + list(self.storage_ring_dict.keys())
+        return [STORAGE_RING_NONE_LABEL] + self.get_storage_ring_names()
+
+    def set_storage_ring_filter(self):
+        """Rebuild the combo box, keeping the selected ring if the filter still shows it.
+
+        storage_ring_index cannot be used here: the checkbox has already changed
+        when this callback runs, so the index refers to the previous list. The
+        selection is recovered from storage_ring_name, which the filter never
+        touches, so hiding and showing again restores it.
+        """
+        items = self.get_storage_ring_list()
+        index = self.get_storage_ring_index(self.storage_ring_name)
+
+        self.storage_ring_combo.blockSignals(True)
+        self.storage_ring_combo.clear()
+        for item in items: self.storage_ring_combo.addItem(item)
+        self.storage_ring_combo.setCurrentIndex(index)
+        self.storage_ring_combo.blockSignals(False)
+
+        self.storage_ring_index = index  # the electron beam fields are left untouched
+
+        self.update()
 
     def current_storage_ring_name(self):
         names = self.get_storage_ring_list()
@@ -784,7 +822,13 @@ class OWEBS(OWWidget):
         name = self.current_storage_ring_name()
         return None if name is None else self.storage_ring_dict[name]
 
+    def get_storage_ring_index(self, name):
+        """Position of a ring in the combo box, 0 (<None>) if it is absent or hidden by the filter."""
+        items = self.get_storage_ring_list()
+        return items.index(name) if name in items else 0
+
     def set_storage_ring(self):
+        self.storage_ring_name = self.current_storage_ring_name() or ""  # remember across filter changes
         self.set_electron_beam_from_storage_ring()
         self.set_visible()
         self.update()
