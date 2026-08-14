@@ -41,36 +41,28 @@ BOTH = 3
 # The database is a dictionary {id_name: {parameters}}. "id_name" is the unique
 # identifier of the insertion device and is used as key everywhere in this widget.
 # Each entry holds:
-#     id_name            (str)   unique identifier, e.g. "CPMU18"
-#     label              (str)   text shown in the combo box, e.g. "ID01 CPMU18"
-#     straight_section   (int)   number of the straight section
+#     id_name            (str)   unique identifier, e.g. "PETRA PB11"
+#     label              (str)   text shown in the combo box
+#     ring               (str)   storage ring the device belongs to
+#     device_type        (str)   "undulator" or "wiggler"
 #     id_period          (float) period [m]
 #     id_period_mm       (float) period [mm]
+#     number_of_periods  (float)
 #     id_length          (float) length [m]
 #     id_minimum_gap_mm  (float) minimum gap [mm]
-#     A                  (list)  gap parametrization [B_1, B_2, ..., alpha_1, alpha_2, ...]
-#     Bmax               (float) peak field [T] at the minimum gap
+#     gap_method         (str)   key of GAP_METHODS, see below
+#     gap_params         (dict)  {parameter name: value} for that method
 #     Kmax               (float) deflection parameter at the minimum gap
+#     beamline_name, date, reference1..3, comment    (str) documentation only
+#
+# See the header of the yaml file for the input units.
 #
 
 NONE_LABEL = "<None>"  # first entry of the combo box, means "no ID selected"
 
-N_A_COEFFICIENTS = 7  # number of a_i fields of the gap parametrization in the GUI
+DEFAULT_MINIMUM_GAP_MM = 30.0  # used when the database does not provide a minimum gap
 
-DEFAULT_MINIMUM_GAP_MM = 30.0  # used when the database does not define a minimum gap
-
-# Column index of each field in the csv database
-# (created in nice with the ID app: /segfs/tango/bin/jsrund).
-# The a_i coefficients occupy the N_A_COEFFICIENTS columns starting at CSV_A_FIRST_COLUMN.
-CSV_COLUMNS = {"straight_section" : 0,
-               "id_name"          : 1,
-               "id_period_mm"     : 3,
-               "id_length_mm"     : 4,
-               "id_minimum_gap_mm": 5,
-               }
-CSV_A_FIRST_COLUMN = 6
-CSV_SKIP_HEADER = 3
-CSV_SKIP_FOOTER = 1
+YAML_ID_ROOT_KEY = "IDs"  # top level key of the yaml file holding the list of devices
 
 
 def to_float(value, default=None):
@@ -80,109 +72,268 @@ def to_float(value, default=None):
         return default
 
 
-def magnetic_field_from_gap(gap_mm, id_period_mm, id_name, A):
-    """Peak magnetic field [T] of an insertion device at a given gap.
-
-    A = [B_1, B_2, ..., alpha_1, alpha_2, ...] (an even number of coefficients):
-
-        B = Sum_i B_i * exp( -pi * alpha_i * i * gap_mm / id_period_mm )
-
-    with i from 1 to len(A) // 2. The coefficients must be filled from the left;
-    undefined (None) ones are dropped, so the number of harmonics used follows
-    from how many coefficients are given. gap_mm may be a scalar or an array.
-    """
-    A = [a for a in A if a is not None]
-
-    gap = numpy.asarray(gap_mm, dtype=float)
-    B = numpy.zeros_like(gap)
-
-    if len(A) == 0:
-        pass
-    elif "HU" in id_name:  # apple undulator. Applied also (WRONG!) to helical undulators
-        reference_gap_mm = 20.0
-        B = A[0] * numpy.exp(-numpy.pi * (gap - reference_gap_mm) / id_period_mm)
-    else:
-        n_harmonics = len(A) // 2
-        for i in range(n_harmonics):
-            B = B + A[i] * numpy.exp(-numpy.pi * A[i + n_harmonics] * (i + 1) * gap / id_period_mm)
-
-    return B if B.ndim > 0 else float(B)
-
-
 def K_from_magnetic_field(B, id_period):  # id_period in m
     return B * id_period * codata.e / (2 * numpy.pi * codata.m_e * codata.c)
 
 
-def create_id_entry(id_name, straight_section, id_period_mm, id_length,
-                    id_minimum_gap_mm=DEFAULT_MINIMUM_GAP_MM, A=()):
-    """Build a single entry of the ID database (id_length in m, gaps and period in mm)."""
-    A = [a for a in A if a is not None]
+def magnetic_field_from_K(K, id_period):  # id_period in m
+    return K / (id_period * codata.e / (2 * numpy.pi * codata.m_e * codata.c))
+
+
+#
+# Gap parametrization methods
+#
+# Each device of the database says, with its "gap_method" key, which formula
+# relates its gap to its deflection parameter K. A method is described by:
+#     parameters  (tuple) names of its parameters, in the order they are shown
+#                         in the "Gap parametrization" box of the Settings tab
+#     K_from_gap  (func)  K(gap_mm, parameters dictionary), gap_mm scalar or array
+#     gap_from_K  (func)  the analytical inverse, or None to invert numerically
+#     formula     (str)   shown in the Info tab
+#     script      (str)   code used by the generated python script; it receives
+#                         gap_mm and gap_parameters and must define Karray
+#
+# "LU" is the period [mm] used by the parametrization. It usually equals the
+# period of the device, and defaults to it when the database does not give it.
+#
+
+GAP_METHOD_ESRF_EXP = "esrf-exp"
+GAP_METHOD_PETRA3_LINEAR = "petra3-linear"
+GAP_METHOD_ESRF_APPLE = "esrf-apple"
+
+ESRF_EXP_HARMONICS = 3  # number of terms of the esrf-exp sum
+
+
+def K_from_gap_esrf_exp(gap_mm, p):
+    """K from the sum of exponentials used by the ESRF database.
+
+    B = Sum_i A_i * exp(-pi * A_(i+3) * i * gap / LU),  i = 1...3
+    i.e. A_1..A_3 are the amplitudes B_i [T] and A_4..A_6 the decays alpha_i.
+    """
+    gap = numpy.asarray(gap_mm, dtype=float)
+
+    B = numpy.zeros_like(gap)
+    for i in range(ESRF_EXP_HARMONICS):
+        amplitude, decay = p["A%d" % (i + 1)], p["A%d" % (i + 1 + ESRF_EXP_HARMONICS)]
+        if amplitude == 0: continue
+        B = B + amplitude * numpy.exp(-numpy.pi * decay * (i + 1) * gap / p["LU"])
+
+    return K_from_magnetic_field(B, 1e-3 * p["LU"])
+
+
+def K_from_gap_esrf_apple(gap_mm, p):
+    """Apple undulators. Also (WRONG!) applied to helical undulators."""
+    gap = numpy.asarray(gap_mm, dtype=float)
+
+    B = p["A1"] * numpy.exp(-numpy.pi * (gap - p["gap0"]) / p["LU"])
+
+    return K_from_magnetic_field(B, 1e-3 * p["LU"])
+
+
+def K_from_gap_petra3_linear(gap_mm, p):
+    """K from the Petra3Undulator Tango server: K = A * exp(B*x - C*x^2), x = gap/LU."""
+    x = numpy.asarray(gap_mm, dtype=float) / p["LU"]
+
+    return p["A"] * numpy.exp(p["B"] * x - p["C"] * x ** 2)
+
+
+def gap_from_K_petra3_linear(K, p):
+    """Inverse of K_from_gap_petra3_linear: gap = LU * (B + sqrt(B^2 - 4*C*ln(K/A))) / (2*C).
+
+    Returns nan where K cannot be reached by the parametrization, so that the
+    caller can fall back to the numerical inversion.
+    """
+    A, B, C = p["A"], p["B"], p["C"]
+    if A == 0 or C == 0: return numpy.nan
+
+    with numpy.errstate(divide='ignore', invalid='ignore'):
+        discriminant = B ** 2 - 4 * C * numpy.log(numpy.asarray(K, dtype=float) / A)
+        x = (B + numpy.sqrt(discriminant)) / (2 * C)
+
+    return p["LU"] * x
+
+
+GAP_METHODS = {
+    GAP_METHOD_ESRF_EXP: {
+        "parameters": ("A1", "A2", "A3", "A4", "A5", "A6", "LU"),
+        "K_from_gap": K_from_gap_esrf_exp,
+        "gap_from_K": None,  # inverted numerically
+        "formula"   : "B(gap) = Sum_i A_i * exp(-pi * A_(i+3) * i * gap / LU),  i = 1...3\n"
+                      "K(gap) = B(gap) * (LU * 1e-3) * e / (2 * pi * m_e * c)",
+        "script"    : """
+Bmax = numpy.zeros_like(gap_mm)
+for i in range(3):
+    Bmax += gap_parameters['A%d' % (i + 1)] * \\
+            numpy.exp(-numpy.pi * gap_parameters['A%d' % (i + 4)] * (i + 1) * gap_mm / gap_parameters['LU'])
+
+Karray = Bmax * (gap_parameters['LU'] * 1e-3) * codata.e / (2 * numpy.pi * codata.m_e * codata.c)
+""",
+        },
+    GAP_METHOD_PETRA3_LINEAR: {
+        "parameters": ("A", "B", "C", "LU"),
+        "K_from_gap": K_from_gap_petra3_linear,
+        "gap_from_K": gap_from_K_petra3_linear,
+        "formula"   : "K(gap) = A * exp(B * (gap / LU) - C * (gap / LU)^2)\n"
+                      "gap(K) = LU * (B + sqrt(B^2 - 4 * C * ln(K / A))) / (2 * C)",
+        "script"    : """
+x = gap_mm / gap_parameters['LU']
+Karray = gap_parameters['A'] * numpy.exp(gap_parameters['B'] * x - gap_parameters['C'] * x**2)
+""",
+        },
+    GAP_METHOD_ESRF_APPLE: {
+        "parameters": ("A1", "LU", "gap0"),
+        "K_from_gap": K_from_gap_esrf_apple,
+        "gap_from_K": None,  # inverted numerically
+        "formula"   : "B(gap) = A1 * exp(-pi * (gap - gap0) / LU)\n"
+                      "K(gap) = B(gap) * (LU * 1e-3) * e / (2 * pi * m_e * c)\n"
+                      "WARNING: helical/apple undulators are not properly implemented (wrong results)",
+        "script"    : """
+Bmax = gap_parameters['A1'] * numpy.exp(-numpy.pi * (gap_mm - gap_parameters['gap0']) / gap_parameters['LU'])
+Karray = Bmax * (gap_parameters['LU'] * 1e-3) * codata.e / (2 * numpy.pi * codata.m_e * codata.c)
+""",
+        },
+    }
+
+GAP_METHOD_NAMES = list(GAP_METHODS.keys())  # only used to report the available methods
+
+DEFAULT_GAP_METHOD = GAP_METHOD_ESRF_EXP
+
+# number of parameter fields of the "Gap parametrization" box: the widest method
+N_GAP_PARAMETERS = max(len(method["parameters"]) for method in GAP_METHODS.values())
+
+
+def gap_method_parameter_names(gap_method):
+    return GAP_METHODS[gap_method]["parameters"] if gap_method in GAP_METHODS else ()
+
+
+def K_from_gap(gap_mm, gap_method, gap_params):
+    """Deflection parameter of a device at a given gap. gap_mm may be an array."""
+    if gap_method not in GAP_METHODS: return numpy.zeros_like(numpy.asarray(gap_mm, dtype=float))
+
+    K = GAP_METHODS[gap_method]["K_from_gap"](gap_mm, gap_params)
+
+    return K if numpy.ndim(K) > 0 else float(K)
+
+
+def gap_from_K(K, gap_method, gap_params):
+    """Gap giving a deflection parameter K, or nan if the method has no analytical inverse."""
+    inverse = GAP_METHODS[gap_method]["gap_from_K"] if gap_method in GAP_METHODS else None
+    if inverse is None: return numpy.nan
+
+    gap = inverse(K, gap_params)
+
+    return gap if numpy.ndim(gap) > 0 else float(gap)
+
+
+def normalize_gap_parameters(gap_method, gap_params, id_period_mm=None, id_name=""):
+    """Check the parameters of a method and return them as a complete dictionary."""
+    if gap_method not in GAP_METHODS:
+        raise ValueError('"%s": unknown gap method "%s", use one of: %s'
+                         % (id_name, gap_method, ", ".join(GAP_METHOD_NAMES)))
+
+    names = gap_method_parameter_names(gap_method)
+
+    unknown = [key for key in gap_params if key not in names]
+    if unknown:
+        print('Warning: "%s": parameters ignored by the %s method: %s'
+              % (id_name, gap_method, ", ".join(sorted(unknown))))
+
+    parameters = {}
+    for name in names:
+        value = to_float(gap_params.get(name, None))
+        if value is None:
+            # LU defaults to the period of the device, gap0 to the ESRF reference gap
+            if   name == "LU" and id_period_mm: value = id_period_mm
+            elif name == "gap0":                value = 20.0
+            else:
+                value = 0.0
+                print('Warning: "%s": missing parameter %s of the %s method, set to 0'
+                      % (id_name, name, gap_method))
+        parameters[name] = value
+
+    return parameters
+
+
+def create_id_entry(id_name, id_period_mm, number_of_periods,
+                    id_minimum_gap_mm=DEFAULT_MINIMUM_GAP_MM,
+                    gap_method=DEFAULT_GAP_METHOD, gap_params=None, device_type=None,
+                    **documentation):
+    """Build a single entry of the ID database (periods and gaps in mm)."""
+    gap_params = normalize_gap_parameters(gap_method, gap_params or {}, id_period_mm, id_name)
+
+    if device_type is None: device_type = "wiggler" if "W" in id_name else "undulator"
+
     id_period = 1e-3 * id_period_mm
-    Bmax = magnetic_field_from_gap(id_minimum_gap_mm, id_period_mm, id_name, A)
 
-    return {"id_name"          : id_name,
-            "label"            : "ID%02d %s" % (straight_section, id_name),
-            "straight_section" : straight_section,
-            "id_period"        : id_period,
-            "id_period_mm"     : id_period_mm,
-            "id_length"        : id_length,
-            "id_minimum_gap_mm": id_minimum_gap_mm,
-            "A"                : A,
-            "Bmax"             : Bmax,
-            "Kmax"             : K_from_magnetic_field(Bmax, id_period),
-            }
+    entry = {"id_name"          : id_name,
+             "label"            : id_name,
+             "device_type"      : device_type,
+             "id_period"        : id_period,
+             "id_period_mm"     : id_period_mm,
+             "number_of_periods": number_of_periods,
+             "id_length"        : number_of_periods * id_period,
+             "id_minimum_gap_mm": id_minimum_gap_mm,
+             "gap_method"       : gap_method,
+             "gap_params"       : gap_params,
+             "Kmax"             : K_from_gap(id_minimum_gap_mm, gap_method, gap_params),
+             }
+    entry.update(documentation)
+
+    return entry
 
 
-def load_id_database_csv(filename):
-    """Read the csv ID database and return {id_name: {parameters}}."""
+def id_entry_from_yaml(item):
+    """Convert one item of the yaml file into a database entry."""
+    return create_id_entry(
+        id_name           = str(item["name"]),
+        id_period_mm      = float(item["period_length"]),
+        number_of_periods = float(item["periods"]),
+        id_minimum_gap_mm = to_float(item.get("minimum_gap", None), DEFAULT_MINIMUM_GAP_MM),
+        gap_method        = str(item.get("gap_method", DEFAULT_GAP_METHOD)),
+        gap_params        = item.get("gap_params", None),
+        device_type       = item.get("device_type", None),
+        ring              = str(item.get("ring", "")),
+        beamline_name     = str(item.get("beamline_name", "")),
+        date              = str(item.get("date", "")),
+        reference1        = str(item.get("reference1", "")),
+        reference2        = str(item.get("reference2", "")),
+        reference3        = str(item.get("reference3", "")),
+        comment           = str(item.get("comment", "")),
+        )
+
+
+def load_id_database_yaml(filename):
+    """Read the yaml ID database and return {id_name: {parameters}}."""
     try:
-        rows = numpy.genfromtxt(filename, dtype=str, delimiter=',',
-                                skip_header=CSV_SKIP_HEADER, skip_footer=CSV_SKIP_FOOTER,
-                                autostrip=True, case_sensitive=True, loose=True,
-                                invalid_raise=True, encoding='utf-8')
+        import yaml
+    except ImportError:
+        print("PyYAML not available, the ID database cannot be read (pip install pyyaml)")
+        return {}
+
+    try:
+        with open(filename, 'r') as f: content = yaml.safe_load(f)
+        items = content[YAML_ID_ROOT_KEY]
     except Exception as e:
         print("Error reading ID database %s: %s" % (filename, e))
         return {}
 
     database = {}
-    for row in numpy.atleast_2d(rows):
-        id_name = str(row[CSV_COLUMNS["id_name"]])
-        if id_name == "": continue
-        if id_name in database:
-            print("Warning: duplicated id_name in %s: %s (keeping the first one)" % (filename, id_name))
+    for item in items:
+        try:
+            entry = id_entry_from_yaml(item)
+        except Exception as e:
+            print("Error in ID database %s: %s" % (filename, e))
             continue
 
-        database[id_name] = create_id_entry(
-            id_name           = id_name,
-            straight_section  = int(row[CSV_COLUMNS["straight_section"]]),
-            id_period_mm      = float(row[CSV_COLUMNS["id_period_mm"]]),
-            id_length         = 1e-3 * float(row[CSV_COLUMNS["id_length_mm"]]),
-            id_minimum_gap_mm = to_float(row[CSV_COLUMNS["id_minimum_gap_mm"]], DEFAULT_MINIMUM_GAP_MM),
-            A                 = [to_float(row[CSV_A_FIRST_COLUMN + i]) for i in range(N_A_COEFFICIENTS)],
-            )
+        if entry["id_name"] in database:
+            print("Warning: duplicated id_name in %s: %s (keeping the first one)"
+                  % (filename, entry["id_name"]))
+            continue
+
+        database[entry["id_name"]] = entry
 
     return database
 
-
-def id_database_from_columns(columns):
-    """Convert the old format (a dictionary of parallel lists) into {id_name: {parameters}}."""
-    id_names = columns["id_name"]
-    n = len(id_names)
-    get = lambda key, i, default=None: (columns[key][i] if key in columns else default)
-
-    database = {}
-    for i in range(n):
-        id_name = id_names[i]
-        database[id_name] = create_id_entry(
-            id_name           = id_name,
-            straight_section  = get("straight_section", i, 0),
-            id_period_mm      = get("id_period_mm", i, 1e3 * get("id_period", i, 0.0)),
-            id_length         = get("id_length", i, 0.0),
-            id_minimum_gap_mm = to_float(get("id_minimum_gap_mm", i), DEFAULT_MINIMUM_GAP_MM),
-            A                 = [get("a%d" % j, i) for j in range(N_A_COEFFICIENTS)],
-            )
-
-    return database
 
 #
 # Storage ring database
@@ -443,19 +594,23 @@ class OWEBS(OWWidget):
     gap_max = Setting(30.0)
     harmonic_max = Setting(3)
 
-    a0 = Setting('2.083')
-    a1 = Setting('1.0054')
-    a2 = Setting('')
-    a3 = Setting('')
-    a4 = Setting('')
-    a5 = Setting('')
-    a6 = Setting('')
+    # the a_i fields of the "Gap parametrization" box. Which parameter each one
+    # holds depends on the selected method, see GAP_METHODS
+    a0 = Setting("3.2077")
+    a1 = Setting("0.0")
+    a2 = Setting("0.9944")
+    a3 = Setting("1.0771")
+    a4 = Setting("1.0")
+    a5 = Setting("1.1184")
+    a6 = Setting("18.0")
+    # gap method of the selected device: set from the database, not editable
+    gap_method = Setting(DEFAULT_GAP_METHOD)
 
     pow_dens_screen = Setting(30.0)
 
     # data_url = 'ftp://ftp.esrf.eu/pub/scisoft/syned/resources/jsrund.csv'
     # create it in nice with the ID app: /segfs/tango/bin/jsrund
-    data_url = os.path.join(resources.package_dirname("orangecontrib.petra.syned.data"), 'jsrund.csv')
+    data_url = os.path.join(resources.package_dirname("orangecontrib.petra.syned.data"), 'IDs.yaml')
 
     storage_ring_url = os.path.join(resources.package_dirname("orangecontrib.petra.syned.data"), 'SRs.yaml')
 
@@ -466,10 +621,6 @@ class OWEBS(OWWidget):
 
         self.load_id_database()
         self.load_storage_ring_database()
-
-        # OLD FORMAT
-        # self.data_url = "https://raw.githubusercontent.com/srio/shadow3-scripts/master/ESRF-LIGHTSOURCES-EBS/ebs_ids.json"
-        # self.load_id_database_json()
 
         # the stored indices may not exist anymore if the databases changed
         if not (0 <= self.ebs_id_index < len(self.get_id_list())): self.ebs_id_index = 0
@@ -665,9 +816,25 @@ class OWEBS(OWWidget):
                           callback=self.update)
 
         left_box_00 = oasysgui.widgetBox(left_box_0, "Gap parametrization", addSpace=False, orientation="vertical")
-        for i in range(N_A_COEFFICIENTS):
-            oasysgui.lineEdit(left_box_00, self, "a%d" % i, "a%d" % i, labelWidth=260, valueType=str,
+
+        # the method comes from the database entry of the device: showing it as a
+        # label instead of a combo box prevents mixing it with another method's parameters
+        self.gap_method_label = oasysgui.widgetLabel(left_box_00, "")
+        self.gap_method_label.setStyleSheet("font-weight: bold;")
+
+        # the labels of the parameter fields depend on the method, so they are kept
+        # to be renamed and shown/hidden by update_gap_parametrization_box()
+        self.gap_parameter_boxes = []
+        self.gap_parameter_labels = []
+        for i in range(N_GAP_PARAMETERS):
+            parameter_box = oasysgui.widgetBox(left_box_00, "", addSpace=False, orientation="horizontal")
+            parameter_label = oasysgui.widgetLabel(parameter_box, "")
+            parameter_label.setFixedWidth(260)
+            oasysgui.lineEdit(parameter_box, self, "a%d" % i, label=None, valueType=str,
                               orientation="horizontal", callback=self.set_K)
+
+            self.gap_parameter_boxes.append(parameter_box)
+            self.gap_parameter_labels.append(parameter_label)
 
         oasysgui.lineEdit(left_box_0, self, "pow_dens_screen", "Distance to power density screen (m)",
                           labelWidth=260, valueType=float, orientation="horizontal",
@@ -708,14 +875,37 @@ class OWEBS(OWWidget):
     #
     # access to the gap parametrization fields a0, a1, ... of the GUI
     #
-    def get_A(self):
-        # [B_1, B_2, ..., alpha_1, alpha_2, ...], with the empty fields removed
-        A = [to_float(getattr(self, "a%d" % i)) for i in range(N_A_COEFFICIENTS)]
-        return [a for a in A if a is not None]
+    #
+    # access to the gap parametrization: the method and the a_i fields of the GUI
+    #
+    def current_gap_method(self):
+        return self.gap_method if self.gap_method in GAP_METHODS else DEFAULT_GAP_METHOD
 
-    def set_A(self, A):
-        for i in range(N_A_COEFFICIENTS):
-            setattr(self, "a%d" % i, A[i] if i < len(A) else '')
+    def get_gap_parameter_names(self):
+        return gap_method_parameter_names(self.current_gap_method())
+
+    def get_gap_parameters(self):
+        # {parameter name: value} of the selected method, read from the a_i fields
+        return {name: to_float(getattr(self, "a%d" % i), 0.0)
+                for i, name in enumerate(self.get_gap_parameter_names())}
+
+    def set_gap_parameters(self, gap_method, gap_params):
+        self.gap_method = gap_method if gap_method in GAP_METHODS else DEFAULT_GAP_METHOD
+
+        names = self.get_gap_parameter_names()
+        for i in range(N_GAP_PARAMETERS):
+            setattr(self, "a%d" % i, round_significant(gap_params[names[i]]) if i < len(names) else '')
+
+    def update_gap_parametrization_box(self):
+        """Show one field per parameter of the method of the selected device."""
+        names = self.get_gap_parameter_names()
+
+        self.gap_method_label.setText("Method: %s" % self.current_gap_method())
+
+        for i in range(N_GAP_PARAMETERS):
+            visible = i < len(names)
+            self.gap_parameter_boxes[i].setVisible(visible)
+            if visible: self.gap_parameter_labels[i].setText(names[i])
 
     def titles(self):
         return ["K vs Gap", "B vs Gap", "Gap vs resonance energy", "Power vs Gap",
@@ -879,11 +1069,6 @@ class OWEBS(OWWidget):
         has_dispersion = any(entry[key] != 0.0 for key in ("eta_h", "eta_v", "etap_h", "etap_v"))
         self.type_of_properties = 2 if has_dispersion else 1
 
-    def get_id_number(self):
-        entry = self.current_id()
-        if entry is None: return 1  # this is by convention, zero would give errors
-        return entry["straight_section"]
-
     def update_electron_beam(self):
         self.set_visible()
         self.update()
@@ -943,8 +1128,13 @@ class OWEBS(OWWidget):
             "gap": "%4.3f" % self.calculate_gap_from_K(),
         }
 
-        for i in range(N_A_COEFFICIENTS):
-            info_parameters["a%d" % i] = "%s" % str(getattr(self, "a%d" % i))
+        info_parameters["gap_method"] = self.current_gap_method()
+        info_parameters["gap_parameters"] = "\n".join(
+            ["                   %-5s %s" % (name, getattr(self, "a%d" % i))
+             for i, name in enumerate(self.get_gap_parameter_names())])
+        info_parameters["gap_formula"] = "\n".join(
+            ["               " + line for line in
+             GAP_METHODS[self.current_gap_method()]["formula"].split("\n")])
 
         self.info_id.setText(self.info_template().format_map(info_parameters))
         # self.tabs[0].setText(self.info_template().format_map(info_parameters))
@@ -1001,18 +1191,12 @@ class OWEBS(OWWidget):
                Total power radiated by the undulator [W]: {und_power}
                
                Gap in use: {gap} mm
-               Using gap parametrization: 
-                   a0: {a0}
-                   a1: {a1}
-                   a2: {a2}
-                   a3: {a3}
-                   a4: {a4}
-                   a5: {a5}
-                   a6: {a6}
+               Using gap parametrization method: {gap_method}
+{gap_parameters}
                
                Note on calculation: 
-               A = [a0,a1,a2,...] = [B_1, B_2,..., alpha_1, alpha_2,...]
-               Bmax = Sum[B_i * exp( -pi * alpha_i * (gap[mm] / id_period[mm]) )] with i from 1 to the semilength of A. 
+{gap_formula}
+               with the gap and LU in mm.
                
                Resonances:
                
@@ -1057,8 +1241,8 @@ class OWEBS(OWWidget):
                              period_length=self.period_length,
                              number_of_periods=self.number_of_periods)
         else:
-            id_name = self.current_id_name() or ""
-            if "W" in id_name:
+            entry = self.current_id()
+            if entry is not None and entry["device_type"] == "wiggler":
                 return Wiggler(K_horizontal=self.K_horizontal,
                                K_vertical=self.K_vertical,
                                period_length=self.period_length,
@@ -1080,13 +1264,14 @@ class OWEBS(OWWidget):
         self.K_horizontal = 0.0
         self.K_vertical = numpy.round(entry["Kmax"], 4)
         self.period_length = round_significant(entry["id_period"])
-        self.number_of_periods = numpy.round(entry["id_length"] / self.period_length, 3)
+        self.number_of_periods = round_significant(entry["number_of_periods"])
 
     def populate_gap_parametrization(self):
         entry = self.current_id()
         if entry is None: return
 
-        self.set_A(entry["A"])
+        self.set_gap_parameters(entry["gap_method"], entry["gap_params"])
+        self.update_gap_parametrization_box()
 
     def populate_settings_after_setting_K(self):
         syned_undulator = self.get_magnetic_structure()
@@ -1267,7 +1452,9 @@ from srxraylib.plot.gol import plot"""
         script += "\npow_dens_screen        = %g # distance to screen in m" % self.pow_dens_screen
         script += "\nauto_harmonic_number   = %g" % self.auto_harmonic_number
 
-        script += "\nA = " + repr(self.get_A())
+        gap_method = self.current_gap_method()
+        script += "\ngap_method             = %s" % repr(gap_method)
+        script += "\ngap_parameters         = %s" % repr(self.get_gap_parameters())
 
         script += """
 
@@ -1275,19 +1462,15 @@ from srxraylib.plot.gol import plot"""
 # calculations
 #
 gap_mm = numpy.linspace(gap_min * 0.9, gap_max * 1.1, 1000)
-i_half = len(A) // 2
 
-# get K vs gap
-Bmax = numpy.zeros_like(gap_mm)
-for i in range(i_half):
-    Bmax += A[i] * numpy.exp(-numpy.pi * (i + 1) * A[i + i_half] * gap_mm / (period_length * 1e3))
-
-Karray = Bmax * period_length * codata.e / (2 * numpy.pi * codata.m_e * codata.c)
+# get K vs gap, using the @@GAP_METHOD@@ parametrization
+@@GAP_SCRIPT@@
+# peak field of the device, from K and the period
+Bfield = Karray / (period_length * codata.e / (2 * numpy.pi * codata.m_e * codata.c))
 
 # resonance energy
 gamma1 = 1e9 * electron_energy_in_GeV / (codata.m_e *  codata.c**2 / codata.e)
 Karray_horizontal = numpy.zeros_like(Karray)
-Bfield = Bmax # Karray / (period_length * codata.e / (2 * numpy.pi * codata.m_e * codata.c))
 
 theta_x = 0.0
 theta_z = 0.0
@@ -1318,6 +1501,10 @@ plot(gap_mm, ptot,        title="Power vs Gap", xtitle="Gap [mm]", ytitle="Power
 plot(gap_mm, p_dens_peak, title="Power density peak at screen vs Gap", xtitle="Gap [mm]", ytitle="Power density peak at screen [W/mm2]", show=1)
 """
 
+        # the K(gap) part of the script depends on the gap parametrization method
+        script = script.replace("@@GAP_METHOD@@", gap_method)
+        script = script.replace("@@GAP_SCRIPT@@", GAP_METHODS[gap_method]["script"].strip())
+
         self.python_script.set_code(script)
 
     def calculate_resonance_energy(self, Karray):
@@ -1338,12 +1525,7 @@ plot(gap_mm, p_dens_peak, title="Power density peak at screen vs Gap", xtitle="G
     def calculate_K_from_gap(self, gap_mm=None):
         if gap_mm is None: gap_mm = self.gap_mm
 
-        Bmax = self.calculate_B_from_gap(gap_mm,
-                                         self.period_length * 1e3,
-                                         self.current_id_name() or "",
-                                         self.get_A())
-
-        return K_from_magnetic_field(Bmax, self.period_length)
+        return K_from_gap(gap_mm, self.current_gap_method(), self.get_gap_parameters())
 
     def calculate_gap_from_K(self, Kvalue=None):
         if Kvalue is None: Kvalue = self.K_vertical
@@ -1367,9 +1549,12 @@ plot(gap_mm, p_dens_peak, title="Power density peak at screen vs Gap", xtitle="G
                 self.populate_settings_after_setting_K()
                 self.update()
 
-        gap_interpolated = numpy.interp(Kvalue, numpy.flip(K_array), numpy.flip(gap_mm_array))
+        # use the analytical inverse if the method provides one, else interpolate
+        gap = gap_from_K(Kvalue, self.current_gap_method(), self.get_gap_parameters())
+        if not numpy.isfinite(gap):
+            gap = numpy.interp(Kvalue, numpy.flip(K_array), numpy.flip(gap_mm_array))
 
-        return gap_interpolated
+        return gap
 
     def gamma(self):
         return 1e9 * self.electron_energy_in_GeV / (codata.m_e * codata.c ** 2 / codata.e)
@@ -1378,6 +1563,8 @@ plot(gap_mm, p_dens_peak, title="Power density peak at screen vs Gap", xtitle="G
         self.left_box_2_1.setVisible(self.type_of_properties == 0)
         self.left_box_2_2.setVisible(self.type_of_properties == 1)
         self.left_box_2_3.setVisible(self.type_of_properties == 2)
+
+        self.update_gap_parametrization_box()
 
     def check_data(self):
         congruence.checkStrictlyPositiveNumber(self.electron_energy_in_GeV, "Energy")
@@ -1509,29 +1696,11 @@ plot(gap_mm, p_dens_peak, title="Power density peak at screen vs Gap", xtitle="G
         self.electron_beam_divergence_h = xp
         self.electron_beam_divergence_v = yp
 
-    def calculate_B_from_gap(self, gap_mm, id_period_mm, id_name, A, check_elliptical=True):
-        if check_elliptical and "HU" in id_name:
-            ConfirmDialog.confirmed(self,
-                                    message="Helical/Apple undulators not implemented in this app (wrong results)")
-
-        return magnetic_field_from_gap(gap_mm, id_period_mm, id_name, A)
-
     def load_id_database(self):
-        self.data_dict = load_id_database_csv(self.data_url)
+        self.data_dict = load_id_database_yaml(self.data_url)
 
     def load_storage_ring_database(self):
         self.storage_ring_dict = load_storage_rings_yaml(self.storage_ring_url)
-
-    # OLD data format (json file holding a dictionary of parallel lists)
-    def load_id_database_json(self):
-        import json
-        from urllib.request import urlopen
-
-        # e.g. "https://raw.githubusercontent.com/srio/shadow3-scripts/master/ESRF-LIGHTSOURCES-EBS/ebs_ids.json"
-        with urlopen(self.data_url) as u:
-            columns = json.loads(u.read().decode(encoding='UTF-8'))
-
-        self.data_dict = id_database_from_columns(columns)
 
 add_widget_parameters_to_module(__name__)
 
