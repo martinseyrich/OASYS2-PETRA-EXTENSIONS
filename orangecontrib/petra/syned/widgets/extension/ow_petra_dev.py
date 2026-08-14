@@ -76,10 +76,6 @@ def K_from_magnetic_field(B, id_period):  # id_period in m
     return B * id_period * codata.e / (2 * numpy.pi * codata.m_e * codata.c)
 
 
-def magnetic_field_from_K(K, id_period):  # id_period in m
-    return K / (id_period * codata.e / (2 * numpy.pi * codata.m_e * codata.c))
-
-
 #
 # Gap parametrization methods
 #
@@ -530,7 +526,9 @@ class OWEBS(OWWidget):
     keywords = ["data", "file", "load", "read"]
 
     class Outputs:
-        SynedData = Output("SynedData", Beamline)
+        # auto_summary=False: syned has no "summarize" function registered for
+        # Beamline, and this widget does not use the status bar summary anyway
+        SynedData = Output("SynedData", Beamline, auto_summary=False)
 
     want_main_area = 1
 
@@ -610,7 +608,7 @@ class OWEBS(OWWidget):
 
     # data_url = 'ftp://ftp.esrf.eu/pub/scisoft/syned/resources/jsrund.csv'
     # create it in nice with the ID app: /segfs/tango/bin/jsrund
-    data_url = os.path.join(resources.package_dirname("orangecontrib.petra.syned.data"), 'IDs.yaml')
+    data_url = os.path.join(resources.package_dirname("orangecontrib.petra.syned.data"), 'PETRA_IV_IDs.yaml')
 
     storage_ring_url = os.path.join(resources.package_dirname("orangecontrib.petra.syned.data"), 'SRs.yaml')
 
@@ -1253,10 +1251,6 @@ class OWEBS(OWWidget):
                                  period_length=self.period_length,
                                  number_of_periods=self.number_of_periods)
 
-    def check_magnetic_structure_instance(self, magnetic_structure):
-        if not isinstance(magnetic_structure, Undulator):
-            raise ValueError("Magnetic Structure is not a Undulator")
-
     def populate_magnetic_structure(self):
         entry = self.current_id()
         if entry is None: return
@@ -1659,42 +1653,6 @@ plot(gap_mm, p_dens_peak, title="Power density peak at screen vs Gap", xtitle="G
                 self.resetSettings()
             except:
                 pass
-
-    def populate_electron_beam(self, electron_beam=None):
-        if electron_beam is None:
-            electron_beam = ElectronBeam(
-                energy_in_GeV=6.0,
-                energy_spread=0.001,
-                current=0.2,
-                number_of_bunches=1,
-                moment_xx=(3.01836e-05) ** 2,
-                moment_xxp=(0.0) ** 2,
-                moment_xpxp=(4.36821e-06) ** 2,
-                moment_yy=(3.63641e-06) ** 2,
-                moment_yyp=(0.0) ** 2,
-                moment_ypyp=(1.37498e-06) ** 2,
-            )
-
-        self.electron_energy_in_GeV = electron_beam._energy_in_GeV
-        self.electron_energy_spread = electron_beam._energy_spread
-        self.ring_current = electron_beam._current
-        self.number_of_bunches = electron_beam._number_of_bunches
-
-        self.type_of_properties = 1
-
-        self.moment_xx = electron_beam._moment_xx
-        self.moment_xxp = electron_beam._moment_xxp
-        self.moment_xpxp = electron_beam._moment_xpxp
-        self.moment_yy = electron_beam._moment_yy
-        self.moment_yyp = electron_beam._moment_yyp
-        self.moment_ypyp = electron_beam._moment_ypyp
-
-        x, xp, y, yp = electron_beam.get_sigmas_all()
-
-        self.electron_beam_size_h = x
-        self.electron_beam_size_v = y
-        self.electron_beam_divergence_h = xp
-        self.electron_beam_divergence_v = yp
 
     def load_id_database(self):
         self.data_dict = load_id_database_yaml(self.data_url)
