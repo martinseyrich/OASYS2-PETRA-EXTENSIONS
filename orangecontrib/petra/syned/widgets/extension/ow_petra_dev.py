@@ -608,7 +608,7 @@ class OWEBS(OWWidget):
 
     # data_url = 'ftp://ftp.esrf.eu/pub/scisoft/syned/resources/jsrund.csv'
     # create it in nice with the ID app: /segfs/tango/bin/jsrund
-    data_url = os.path.join(resources.package_dirname("orangecontrib.petra.syned.data"), 'PETRA_IV_IDs.yaml')
+    data_url = os.path.join(resources.package_dirname("orangecontrib.petra.syned.data"), 'IDs.yaml')
 
     storage_ring_url = os.path.join(resources.package_dirname("orangecontrib.petra.syned.data"), 'SRs.yaml')
 
@@ -932,8 +932,13 @@ class OWEBS(OWWidget):
             tab.setFixedHeight(self.IMAGE_HEIGHT)
             tab.setFixedWidth(self.IMAGE_WIDTH)
 
-        # info widget
+        # info widget. Its content is aligned with spaces and "=" rules, so it only
+        # lines up in a monospaced font (the default one is proportional)
         self.info_id = oasysgui.textArea(height=self.IMAGE_HEIGHT - 5, width=self.IMAGE_WIDTH - 5)
+        info_font = QFont("Courier New")
+        info_font.setPointSize(11)
+        info_font.setStyleHint(getattr(QFont, "StyleHint", QFont).Monospace)  # Qt6 nests the enum, Qt5 does not
+        self.info_id.setFont(info_font)
         profile_box = oasysgui.widgetBox(self.tab[0], "", addSpace=True, orientation="horizontal",
                                          height=self.IMAGE_HEIGHT, width=self.IMAGE_WIDTH - 5)
         profile_box.layout().addWidget(self.info_id)
@@ -1120,58 +1125,108 @@ class OWEBS(OWWidget):
                                                                                         harmonic=1),
             "CF_v": "%4.3f" % syned_undulator.approximated_coherent_fraction_vertical(syned_electron_beam, harmonic=1),
             "CF": "%4.3f" % syned_undulator.approximated_coherent_fraction(syned_electron_beam, harmonic=1),
-            "url": self.data_url,
-            "storage_ring_url": self.storage_ring_url,
-            "id": self.current_id_label(),
             "gap": "%4.3f" % self.calculate_gap_from_K(),
         }
 
-        info_parameters["gap_method"] = self.current_gap_method()
-        info_parameters["gap_parameters"] = "\n".join(
-            ["                   %-5s %s" % (name, getattr(self, "a%d" % i))
-             for i, name in enumerate(self.get_gap_parameter_names())])
-        info_parameters["gap_formula"] = "\n".join(
-            ["               " + line for line in
-             GAP_METHODS[self.current_gap_method()]["formula"].split("\n")])
+        # the header and the technical details are not templated, so that names and
+        # paths containing braces cannot break the formatting
+        # setPlainText, not setText: the latter auto-detects rich text, which would
+        # drop the monospaced font and mangle any reference or comment containing "<"
+        self.info_id.setPlainText(self.info_header() +
+                                  self.info_template().format_map(info_parameters) +
+                                  self.info_details())
 
-        self.info_id.setText(self.info_template().format_map(info_parameters))
-        # self.tabs[0].setText(self.info_template().format_map(info_parameters))
+    #
+    # Info tab. The layout follows what a user needs first: which beamline this
+    # device belongs to, then the numbers, then the technical details at the end
+    #
+    INFO_INDENT = " " * 15
+    INFO_RULE = "=" * 62
+
+    def info_section(self, title):
+        return "\n%s====== %s %s\n" % (self.INFO_INDENT, title, "=" * max(0, 54 - len(title)))
+
+    def info_line(self, text=""):
+        return "%s%s\n" % (self.INFO_INDENT, text)
+
+    def info_header(self):
+        """Beamline and device identification, shown at the very top."""
+        entry = self.current_id()
+
+        txt = "\n" + self.info_line(self.INFO_RULE)
+        if entry is None:
+            txt += self.info_line("No insertion device selected")
+            txt += self.info_line("The values below are the ones set in the widget.")
+        else:
+            beamline_name = entry.get("beamline_name", "")
+            txt += self.info_line(beamline_name if beamline_name else "(no beamline name in the database)")
+            device = "Insertion device: %s" % entry["id_name"]
+            if entry.get("ring", ""): device += "   (%s)" % entry["ring"]
+            txt += self.info_line(device)
+        txt += self.info_line(self.INFO_RULE)
+
+        return txt
+
+    def info_details(self):
+        """Gap parametrization, storage ring and device data: rarely needed, so last."""
+        return self.info_gap_parametrization() + self.info_electron_beam() + self.info_insertion_device()
+
+    def info_provenance(self, entry, database_url):
+        """Where an entry of a database comes from: date, references, comment, file."""
+        txt = ""
+        if entry is not None:
+            if entry.get("date", ""): txt += self.info_line("entry created: %s" % entry["date"])
+            for key in ("reference1", "reference2", "reference3"):
+                if entry.get(key, ""): txt += self.info_line("%s: %s" % (key, entry[key]))
+            if entry.get("comment", ""): txt += self.info_line("comment: %s" % entry["comment"])
+
+        return txt + self.info_line("database: %s" % database_url)
+
+    def info_gap_parametrization(self):
+        gap_method = self.current_gap_method()
+
+        txt = self.info_section("gap parametrization")
+        txt += self.info_line("method: %s" % gap_method)
+        for i, name in enumerate(self.get_gap_parameter_names()):
+            txt += self.info_line("    %-5s %s" % (name, getattr(self, "a%d" % i)))
+        txt += self.info_line()
+        txt += self.info_line("Note on calculation:")
+        for line in GAP_METHODS[gap_method]["formula"].split("\n"): txt += self.info_line(line)
+        txt += self.info_line("with the gap and LU in mm.")
+
+        return txt
 
     def info_electron_beam(self):
         entry = self.current_storage_ring()
 
-        txt = "\n"
-        txt += "================ electron parameters ===========\n"
-        txt += "storage ring: %s\n" % (STORAGE_RING_NONE_LABEL if entry is None else entry["name"])
-        if entry is not None and entry.get("comment", ""):
-            txt += "              %s\n" % entry["comment"]
+        txt = self.info_section("electron beam")
+        txt += self.info_line("storage ring: %s" % (STORAGE_RING_NONE_LABEL if entry is None else entry["name"]))
 
-        if self.type_of_properties == 0:
-            txt += "defined by the 2nd Moments\n"
-        elif self.type_of_properties == 2:
-            txt += "defined by the Twiss parameters\n"
-        elif self.type_of_properties == 3:
-            txt += "zero emittance\n"
-        else:
-            txt += "defined by the Size/Divergence\n"
+        if   self.type_of_properties == 0: txt += self.info_line("defined by the 2nd Moments")
+        elif self.type_of_properties == 2: txt += self.info_line("defined by the Twiss parameters")
+        elif self.type_of_properties == 3: txt += self.info_line("zero emittance")
+        else:                              txt += self.info_line("defined by the Size/Divergence")
 
         if self.type_of_properties != 3:
-            txt += "sigma x: %5.2f um\n" % (1e6 * self.electron_beam_size_h)
-            txt += "sigma y: %5.2f um\n" % (1e6 * self.electron_beam_size_v)
-            txt += "sigma xp: %5.2f urad\n" % (1e6 * self.electron_beam_divergence_h)
-            txt += "sigma yp: %5.2f urad\n" % (1e6 * self.electron_beam_divergence_v)
-        txt += "================================================\n"
+            txt += self.info_line("sigma x:  %5.2f um"   % (1e6 * self.electron_beam_size_h))
+            txt += self.info_line("sigma y:  %5.2f um"   % (1e6 * self.electron_beam_size_v))
+            txt += self.info_line("sigma xp: %5.2f urad" % (1e6 * self.electron_beam_divergence_h))
+            txt += self.info_line("sigma yp: %5.2f urad" % (1e6 * self.electron_beam_divergence_v))
+
+        txt += self.info_line()
+        txt += self.info_provenance(entry, self.storage_ring_url)
 
         return txt
 
+    def info_insertion_device(self):
+        txt = self.info_section("insertion device")
+        txt += self.info_provenance(self.current_id(), self.data_url)
+
+        return txt + "\n"
+
     def info_template(self):
-        return self.info_electron_beam() + \
-               """
-               ID data url: {url}
-               storage ring data url: {storage_ring_url}
-               id_name: {id}
-               
-               ================ input parameters ===========
+        return """
+               ====== input parameters ======================================
                Electron beam energy [GeV]: {electron_energy_in_GeV}
                Electron current:           {ring_current}
                Period Length [m]:          {period_length}
@@ -1179,7 +1234,8 @@ class OWEBS(OWWidget):
                
                Horizontal K:               {K_horizontal}
                Vertical K:                 {K_vertical}
-               ==============================================
+               Gap in use [mm]:            {gap}
+               ==============================================================
                
                Electron beam gamma:                {gamma}
                Undulator Length [m]:               {undulator_length}
@@ -1187,14 +1243,6 @@ class OWEBS(OWWidget):
                Vertical Peak Magnetic field [T]:   {B_vertical}
                
                Total power radiated by the undulator [W]: {und_power}
-               
-               Gap in use: {gap} mm
-               Using gap parametrization method: {gap_method}
-{gap_parameters}
-               
-               Note on calculation: 
-{gap_formula}
-               with the gap and LU in mm.
                
                Resonances:
                
@@ -1228,7 +1276,6 @@ class OWEBS(OWWidget):
                    Horizontal: {CF_h}
                    Vertical: {CF_v} 
                    Coherent fraction 2D (HxV): {CF} 
-               
                """
 
     def get_magnetic_structure(self, check_for_wiggler=False):
