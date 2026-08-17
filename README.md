@@ -33,21 +33,3 @@ python -m pip install -e . --no-deps --no-binary :all:
 ```
 
 When restarting Oasys, you will see the PETRA addons there.
-
-## Upload new version to the pypi server
-
-First create a new version using your developper installation. Do not forget to increment the version number in setup.py
-
-+ Then run:
-
-```
-python setup.py sdist
-```
-
-+ Followed by:
-
-```
-python -m twine upload dist/OASYS2-PETRA-Extensions-X.X.X.tar.gz
-```
-
-You need an account in pypi.org and be authorized in https://pypi.org/project/OASYS2-PETRA-Extensions/

@@ -47,14 +47,14 @@
 
 __authors__ = ["Martin Seyrich", "M Sanchez del Rio"]
 __license__ = "MIT"
-__date__ = "01/07/2026"
+__date__ = "17/08/2026"
 
 import os
 import sys
 from setuptools import find_packages, setup
 
 NAME = 'OASYS2-PETRA-EXTENSIONS'
-VERSION = '0.0.1'
+VERSION = '0.1.0'
 ISRELEASED = False
 
 DESCRIPTION = 'oasys2-petra-extensions'
@@ -88,10 +88,8 @@ SETUP_REQUIRES = (
 
 INSTALL_REQUIRES = (
                     'oasys2>=0.0.51',
-                    'pandas',
-                    'numba',
                     "joblib",
-                    "pyyaml",
+                    "yaml",
                     )
 
 PACKAGES = find_packages(exclude=('*.tests', '*.tests.*', 'tests.*', 'tests'))
