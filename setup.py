@@ -54,7 +54,7 @@ import sys
 from setuptools import find_packages, setup
 
 NAME = 'OASYS2-PETRA-EXTENSIONS'
-VERSION = '0.1.0'
+VERSION = '0.1.1'
 ISRELEASED = False
 
 DESCRIPTION = 'oasys2-petra-extensions'
@@ -89,7 +89,7 @@ SETUP_REQUIRES = (
 INSTALL_REQUIRES = (
                     'oasys2>=0.0.51',
                     "joblib",
-                    "yaml",
+                    "PyYAML",
                     )
 
 PACKAGES = find_packages(exclude=('*.tests', '*.tests.*', 'tests.*', 'tests'))
