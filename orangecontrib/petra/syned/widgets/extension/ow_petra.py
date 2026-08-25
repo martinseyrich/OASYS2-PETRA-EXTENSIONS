@@ -2,6 +2,7 @@ import os
 import sys
 import numpy
 import scipy.constants as codata
+from urllib.request import urlopen
 
 from syned.storage_ring.magnetic_structures.undulator import Undulator
 from syned.storage_ring.magnetic_structures.wiggler import Wiggler
@@ -97,20 +98,43 @@ GAP_METHOD_ESRF_EXP = "esrf-exp"
 GAP_METHOD_PETRA3_LINEAR = "petra3-linear"
 GAP_METHOD_ESRF_APPLE = "esrf-apple"
 
-ESRF_EXP_HARMONICS = 3  # number of terms of the esrf-exp sum
+ESRF_EXP_MAX_COEFFICIENTS = 6  # A1...A6, i.e. at most three harmonics
+
+
+def esrf_exp_amplitudes_and_decays(p):
+    """Split the A1...A6 coefficients into amplitudes and decays.
+
+    The vector A = [A1, A2, ...] is ALWAYS the amplitudes followed by the decays:
+        A = [B_1, ..., B_n, alpha_1, ..., alpha_n]
+    so how many harmonics it describes follows from how many coefficients are
+    given, not from a fixed layout. Coefficients are filled from the left and the
+    unused ones left at zero, so trailing zeros are dropped before splitting:
+        A1, A2 given          -> 1 harmonic:  B_1 = A1, alpha_1 = A2
+        A1...A4 given         -> 2 harmonics: B = A1, A2   alpha = A3, A4
+        A1...A6 given         -> 3 harmonics: B = A1..A3   alpha = A4..A6
+    A zero between non-zero coefficients is a real value (a harmonic with no
+    amplitude) and is kept.
+    """
+    A = [p.get("A%d" % (i + 1), 0.0) or 0.0 for i in range(ESRF_EXP_MAX_COEFFICIENTS)]
+
+    while A and A[-1] == 0: A.pop()  # trailing zeros mean "not given"
+
+    n_harmonics = len(A) // 2  # an odd leftover coefficient cannot be paired, so it is ignored
+
+    return A[:n_harmonics], A[n_harmonics:2 * n_harmonics]
 
 
 def K_from_gap_esrf_exp(gap_mm, p):
     """K from the sum of exponentials used by the ESRF database.
 
-    B = Sum_i A_i * exp(-pi * A_(i+3) * i * gap / LU),  i = 1...3
-    i.e. A_1..A_3 are the amplitudes B_i [T] and A_4..A_6 the decays alpha_i.
+    B = Sum_i B_i * exp(-pi * alpha_i * i * gap / LU),  i = 1...n
+    with n the number of harmonics implied by the coefficients given.
     """
     gap = numpy.asarray(gap_mm, dtype=float)
+    amplitudes, decays = esrf_exp_amplitudes_and_decays(p)
 
     B = numpy.zeros_like(gap)
-    for i in range(ESRF_EXP_HARMONICS):
-        amplitude, decay = p["A%d" % (i + 1)], p["A%d" % (i + 1 + ESRF_EXP_HARMONICS)]
+    for i, (amplitude, decay) in enumerate(zip(amplitudes, decays)):
         if amplitude == 0: continue
         B = B + amplitude * numpy.exp(-numpy.pi * decay * (i + 1) * gap / p["LU"])
 
@@ -154,13 +178,20 @@ GAP_METHODS = {
         "parameters": ("A1", "A2", "A3", "A4", "A5", "A6", "LU"),
         "K_from_gap": K_from_gap_esrf_exp,
         "gap_from_K": None,  # inverted numerically
-        "formula"   : "B(gap) = Sum_i A_i * exp(-pi * A_(i+3) * i * gap / LU),  i = 1...3\n"
+        "formula"   : "A = [A1, A2, ...] = [B_1, ..., B_n, alpha_1, ..., alpha_n]\n"
+                      "        (n = half the number of coefficients given)\n"
+                      "B(gap) = Sum_i B_i * exp(-pi * alpha_i * i * gap / LU),  i = 1...n\n"
                       "K(gap) = B(gap) * (LU * 1e-3) * e / (2 * pi * m_e * c)",
         "script"    : """
+# A is the amplitudes followed by the decays, so the number of harmonics
+# follows from how many coefficients are given (trailing zeros = not given)
+A = [gap_parameters['A%d' % (i + 1)] for i in range(6)]
+while A and A[-1] == 0: A.pop()
+n_harmonics = len(A) // 2
+
 Bmax = numpy.zeros_like(gap_mm)
-for i in range(3):
-    Bmax += gap_parameters['A%d' % (i + 1)] * \\
-            numpy.exp(-numpy.pi * gap_parameters['A%d' % (i + 4)] * (i + 1) * gap_mm / gap_parameters['LU'])
+for i in range(n_harmonics):
+    Bmax += A[i] * numpy.exp(-numpy.pi * A[i + n_harmonics] * (i + 1) * gap_mm / gap_parameters['LU'])
 
 Karray = Bmax * (gap_parameters['LU'] * 1e-3) * codata.e / (2 * numpy.pi * codata.m_e * codata.c)
 """,
@@ -247,6 +278,18 @@ def normalize_gap_parameters(gap_method, gap_params, id_period_mm=None, id_name=
                       % (id_name, name, gap_method))
         parameters[name] = value
 
+    if gap_method == GAP_METHOD_ESRF_EXP:
+        amplitudes, decays = esrf_exp_amplitudes_and_decays(parameters)
+        if len(amplitudes) == 0:
+            print('Warning: "%s": the esrf-exp coefficients are all zero, the field will be zero' % id_name)
+        else:
+            given = [parameters["A%d" % (i + 1)] for i in range(ESRF_EXP_MAX_COEFFICIENTS)]
+            while given and given[-1] == 0: given.pop()
+            if len(given) % 2:
+                print('Warning: "%s": esrf-exp got %d coefficients, which is odd; A%d cannot be paired '
+                      'and is ignored (%d harmonic(s) used)'
+                      % (id_name, len(given), len(given), len(amplitudes)))
+
     return parameters
 
 
@@ -298,32 +341,23 @@ def id_entry_from_yaml(item):
         )
 
 
-def load_id_database_yaml(filename):
-    """Read the yaml ID database and return {id_name: {parameters}}."""
-    try:
-        import yaml
-    except ImportError:
-        print("PyYAML not available, the ID database cannot be read (pip install pyyaml)")
-        return {}
+def parse_id_database_yaml(text, location=""):
+    """Parse the yaml ID database and return {id_name: {parameters}}."""
+    import yaml
 
-    try:
-        with open(filename, 'r') as f: content = yaml.safe_load(f)
-        items = content[YAML_ID_ROOT_KEY]
-    except Exception as e:
-        print("Error reading ID database %s: %s" % (filename, e))
-        return {}
+    items = yaml.safe_load(text)[YAML_ID_ROOT_KEY]
 
     database = {}
     for item in items:
         try:
             entry = id_entry_from_yaml(item)
         except Exception as e:
-            print("Error in ID database %s: %s" % (filename, e))
+            print("Error in ID database %s: %s" % (location, e))
             continue
 
         if entry["id_name"] in database:
             print("Warning: duplicated id_name in %s: %s (keeping the first one)"
-                  % (filename, entry["id_name"]))
+                  % (location, entry["id_name"]))
             continue
 
         database[entry["id_name"]] = entry
@@ -481,37 +515,103 @@ def storage_ring_entry_from_yaml(item):
         )
 
 
-def load_storage_rings_yaml(filename):
-    """Read the yaml storage ring database and return {name: {parameters}}."""
-    try:
-        import yaml
-    except ImportError:
-        print("PyYAML not available, the storage ring database cannot be read (pip install pyyaml)")
-        return {}
+def parse_storage_rings_yaml(text, location=""):
+    """Parse the yaml storage ring database and return {name: {parameters}}."""
+    import yaml
 
-    try:
-        with open(filename, 'r') as f: content = yaml.safe_load(f)
-        items = content[YAML_ROOT_KEY]
-    except Exception as e:
-        print("Error reading storage ring database %s: %s" % (filename, e))
-        return {}
+    items = yaml.safe_load(text)[YAML_ROOT_KEY]
 
     database = {}
     for item in items:
         try:
             entry = storage_ring_entry_from_yaml(item)
         except Exception as e:
-            print("Error in storage ring database %s: %s" % (filename, e))
+            print("Error in storage ring database %s: %s" % (location, e))
             continue
 
         if entry["name"] in database:
             print("Warning: duplicated storage ring name in %s: %s (keeping the first one)"
-                  % (filename, entry["name"]))
+                  % (location, entry["name"]))
             continue
 
         database[entry["name"]] = entry
 
     return database
+
+
+#
+# Where the yaml databases come from
+#
+# The parameters change more often than the package is released, so the files are
+# fetched from the web and the copy shipped with the package is only a fallback.
+# "Auto" tries the sources in the order of DATA_SOURCE_PRIORITY; choosing one
+# explicitly uses that source alone, so that a failure is reported and not hidden
+# behind a silent fallback to possibly outdated values.
+#
+
+ID_DATABASE_FILENAME = "IDs.yaml"
+STORAGE_RING_DATABASE_FILENAME = "SRs.yaml"
+
+DATA_SOURCE_AUTO = "Auto (try in order)"
+DATA_SOURCE_GITHUB = "GitHub"
+DATA_SOURCE_DESY = "DESY"
+DATA_SOURCE_LOCAL = "local copy in the package"
+
+DATA_SOURCES = [DATA_SOURCE_AUTO, DATA_SOURCE_GITHUB, DATA_SOURCE_DESY, DATA_SOURCE_LOCAL]
+DATA_SOURCE_PRIORITY = [DATA_SOURCE_GITHUB, DATA_SOURCE_DESY, DATA_SOURCE_LOCAL]
+
+DATA_SOURCE_URLS = {
+    DATA_SOURCE_GITHUB: "https://raw.githubusercontent.com/martinseyrich/sr-params/refs/heads/main/",
+    DATA_SOURCE_DESY  : "https://desy.de/~seyrichm/sr-params/",
+    }
+
+LOCAL_DATA_PACKAGE = "orangecontrib.petra.syned.data"
+
+DATA_DOWNLOAD_TIMEOUT = 10  # seconds, so that a slow network cannot hang the widget
+
+
+def data_file_location(source, filename):
+    """Full url or path of a database file for a given source."""
+    if source == DATA_SOURCE_LOCAL:
+        return os.path.join(resources.package_dirname(LOCAL_DATA_PACKAGE), filename)
+
+    return DATA_SOURCE_URLS[source] + filename
+
+
+def read_data_file(source, filename):
+    """Text of a database file, from the web or from the package."""
+    location = data_file_location(source, filename)
+
+    if source == DATA_SOURCE_LOCAL:
+        with open(location, 'r', encoding='utf-8') as f: return f.read(), location
+
+    with urlopen(location, timeout=DATA_DOWNLOAD_TIMEOUT) as u: return u.read().decode('utf-8'), location
+
+
+def load_database(filename, source, parse):
+    """Load one yaml database. Returns (database, location used, list of failures)."""
+    try:
+        import yaml  # noqa: F401  checked once here, the parsers assume it is there
+    except ImportError:
+        return {}, "not available", ["PyYAML is not installed (pip install pyyaml)"]
+
+    sources = DATA_SOURCE_PRIORITY if source == DATA_SOURCE_AUTO else [source]
+
+    failures = []
+    for candidate in sources:
+        try:
+            text, location = read_data_file(candidate, filename)
+            database = parse(text, location)
+            if len(database) > 0:
+                for failure in failures: print("Warning: %s" % failure)
+                return database, location, failures
+            failures.append("%s: no usable entry in %s" % (candidate, location))
+        except Exception as e:
+            failures.append("%s: %s" % (candidate, e))
+
+    for failure in failures: print("Error: %s" % failure)
+
+    return {}, "not available", failures
 
 
 class OWEBS(OWWidget):
@@ -582,7 +682,10 @@ class OWEBS(OWWidget):
     period_length = Setting(0.018)
     number_of_periods = Setting(10)
 
-    ebs_id_index = Setting(0)
+    data_source_index = Setting(0)     # index into DATA_SOURCES, 0 = Auto
+
+    ebs_id_index = Setting(0)          # position in the combo box, depends on the database
+    ebs_id_name = Setting("")          # unique identifier of the selected device, "" = <None>
     storage_ring_index = Setting(0)   # position in the combo box, depends on the filter
     storage_ring_name = Setting("")    # unique identifier of the selected ring, "" = <None>
     show_only_filtered_storage_rings = Setting(0)
@@ -606,11 +709,9 @@ class OWEBS(OWWidget):
 
     pow_dens_screen = Setting(30.0)
 
-    # data_url = 'ftp://ftp.esrf.eu/pub/scisoft/syned/resources/jsrund.csv'
-    # create it in nice with the ID app: /segfs/tango/bin/jsrund
-    data_url = os.path.join(resources.package_dirname("orangecontrib.petra.syned.data"), 'IDs.yaml')
-
-    storage_ring_url = os.path.join(resources.package_dirname("orangecontrib.petra.syned.data"), 'SRs.yaml')
+    # location the databases were actually read from, filled in by the loaders
+    data_url = "not loaded"
+    storage_ring_url = "not loaded"
 
     data_dict = {}          # {id_name: {parameters}}, see "ID database" above
     storage_ring_dict = {}  # {name: {parameters}}, see "Storage ring database" above
@@ -620,8 +721,9 @@ class OWEBS(OWWidget):
         self.load_id_database()
         self.load_storage_ring_database()
 
-        # the stored indices may not exist anymore if the databases changed
-        if not (0 <= self.ebs_id_index < len(self.get_id_list())): self.ebs_id_index = 0
+        # the databases can change under us now that they are fetched from the web,
+        # so the selections are restored by name, not by position
+        self.ebs_id_index = self.get_id_index(self.ebs_id_name)
         self.storage_ring_index = self.get_storage_ring_index(self.storage_ring_name)
 
         self.runaction = OWAction("Send Data", self)
@@ -668,7 +770,7 @@ class OWEBS(OWWidget):
 
         self.tab_sou = oasysgui.createTabPage(self.tabs_setting, "Light Source Setting")
 
-        gui.comboBox(self.tab_sou, self, "ebs_id_index", label="Load ID parameters from database list: ",
+        self.id_combo = gui.comboBox(self.tab_sou, self, "ebs_id_index", label="Load ID parameters from database list: ",
                      labelWidth=350,
                      items=self.get_id_list(), callback=self.set_id, sendSelectedValue=False, orientation="horizontal")
 
@@ -799,7 +901,7 @@ class OWEBS(OWWidget):
         tab_util = oasysgui.createTabPage(self.tabs_setting, "Settings")
 
         left_box_0 = oasysgui.widgetBox(tab_util, "Advanced settings",
-                                        addSpace=False, orientation="vertical", height=450)
+                                        addSpace=False, orientation="vertical")
 
         oasysgui.lineEdit(left_box_0, self, "gap_min", "minimum gap",
                           labelWidth=260, valueType=float, orientation="horizontal",
@@ -838,9 +940,21 @@ class OWEBS(OWWidget):
                           labelWidth=260, valueType=float, orientation="horizontal",
                           callback=self.update)
 
+        database_box = oasysgui.widgetBox(tab_util, "Databases", addSpace=True, orientation="vertical")
+
+        gui.comboBox(database_box, self, "data_source_index", label="Read the parameter files from",
+                     labelWidth=200, items=DATA_SOURCES, callback=self.set_data_source,
+                     sendSelectedValue=False, orientation="horizontal")
+
+        gui.button(database_box, self, "Reload now", callback=self.set_data_source, width=120)
+
+        self.data_source_label = oasysgui.widgetLabel(database_box, "")
+        self.data_source_label.setWordWrap(True)
+
         self.initializeTabs()
 
         self.populate_settings_after_setting_K()
+        self.update_data_source_status()
         self.set_visible()
         self.update()
 
@@ -1082,8 +1196,8 @@ class OWEBS(OWWidget):
         self.update_plots()
         self.update_script()
 
-    def update_info(self):
-
+    def info_parameters(self):
+        """The scalar results shown in the Info tab, as formatted strings."""
         syned_electron_beam = self.get_electron_beam()
         syned_undulator = self.get_magnetic_structure()
 
@@ -1128,12 +1242,15 @@ class OWEBS(OWWidget):
             "gap": "%4.3f" % self.calculate_gap_from_K(),
         }
 
+        return info_parameters
+
+    def update_info(self):
         # the header and the technical details are not templated, so that names and
         # paths containing braces cannot break the formatting
         # setPlainText, not setText: the latter auto-detects rich text, which would
         # drop the monospaced font and mangle any reference or comment containing "<"
         self.info_id.setPlainText(self.info_header() +
-                                  self.info_template().format_map(info_parameters) +
+                                  self.info_template().format_map(self.info_parameters()) +
                                   self.info_details())
 
     #
@@ -1354,7 +1471,14 @@ class OWEBS(OWWidget):
         self.populate_settings_after_setting_K()
         self.update()
 
+    def get_id_index(self, id_name):
+        """Position of a device in the combo box, 0 (<None>) if it is absent."""
+        names = self.get_id_names()
+        return names.index(id_name) if id_name in names else 0
+
     def set_id(self):
+        self.ebs_id_name = self.current_id_name() or ""  # survives a database change
+
         entry = self.current_id()
         if entry is not None:
             self.populate_gap_parametrization()
@@ -1425,8 +1549,12 @@ class OWEBS(OWWidget):
         self.plot_canvas[plot_canvas_index].setGraphYLabel(ytitle)
         self.plot_canvas[plot_canvas_index].replot()
 
-    def update_plots(self):
+    def compute_curves(self):
+        """All the curves shown in the plot tabs, on a common gap axis.
 
+        Returned so that the plots and the exported files are always the same
+        numbers. Energies in eV, power in W, power density in W/mm2.
+        """
         gap_mm = numpy.linspace(self.gap_min * 0.9, self.gap_max * 1.1, 1000)
 
         Karray = self.calculate_K_from_gap(gap_mm)
@@ -1450,8 +1578,23 @@ class OWEBS(OWWidget):
         p_dens_peak = ((21 * (self.gamma() ** 2)) / (16 * numpy.pi * Karray) * ptot * g_k) / (
                     (self.pow_dens_screen * 1e3) ** 2)
 
-        self.plot_graph(0, self.titles()[0], gap_mm, Karray, xtitle=self.xtitles()[0], ytitle=self.ytitles()[0])
-        self.plot_graph(1, self.titles()[1], gap_mm, Bfield, xtitle=self.xtitles()[1], ytitle=self.ytitles()[1])
+        return {"gap_mm"            : gap_mm,
+                "K"                 : Karray,
+                "B"                 : Bfield,
+                "E1"                : E1_array,
+                "harmonics"         : dict([(n, E1_array * n) for n in range(1, self.harmonic_max + 1)]),
+                "power"             : ptot,
+                "power_density_peak": p_dens_peak,
+                }
+
+    def update_plots(self):
+        curves = self.compute_curves()
+        gap_mm = curves["gap_mm"]
+
+        self.plot_graph(0, self.titles()[0], gap_mm, curves["K"],
+                        xtitle=self.xtitles()[0], ytitle=self.ytitles()[0])
+        self.plot_graph(1, self.titles()[1], gap_mm, curves["B"],
+                        xtitle=self.xtitles()[1], ytitle=self.ytitles()[1])
         #
         #
         #
@@ -1459,7 +1602,7 @@ class OWEBS(OWWidget):
         ytitle = "Gap [mm]"
         colors = ['green', 'black', 'red', 'brown', 'orange', 'pink'] * self.harmonic_max
         for i in range(1, self.harmonic_max + 1):
-            self.plot_canvas[2].addCurve(E1_array * i * 1e-3, gap_mm,
+            self.plot_canvas[2].addCurve(curves["harmonics"][i] * 1e-3, gap_mm,
                                          "harmonic %d" % i,
                                          xlabel=xtitle, ylabel=ytitle,
                                          symbol='', color=colors[i - 1])
@@ -1471,9 +1614,11 @@ class OWEBS(OWWidget):
         #
         #
         #
-        self.plot_graph(3, self.titles()[3], gap_mm, ptot, xtitle=self.xtitles()[3], ytitle=self.ytitles()[3])
+        self.plot_graph(3, self.titles()[3], gap_mm, curves["power"],
+                        xtitle=self.xtitles()[3], ytitle=self.ytitles()[3])
 
-        self.plot_graph(4, self.titles()[4], gap_mm, p_dens_peak, xtitle=self.xtitles()[4], ytitle=self.ytitles()[4])
+        self.plot_graph(4, self.titles()[4], gap_mm, curves["power_density_peak"],
+                        xtitle=self.xtitles()[4], ytitle=self.ytitles()[4])
 
     def update_script(self):
 
@@ -1701,11 +1846,71 @@ plot(gap_mm, p_dens_peak, title="Power density peak at screen vs Gap", xtitle="G
             except:
                 pass
 
+    #
+    # databases: fetched from the web, with the copy in the package as fallback
+    #
+    def current_data_source(self):
+        if 0 <= self.data_source_index < len(DATA_SOURCES): return DATA_SOURCES[self.data_source_index]
+        return DATA_SOURCE_AUTO
+
     def load_id_database(self):
-        self.data_dict = load_id_database_yaml(self.data_url)
+        self.data_dict, self.data_url, self.data_failures = \
+            load_database(ID_DATABASE_FILENAME, self.current_data_source(), parse_id_database_yaml)
 
     def load_storage_ring_database(self):
-        self.storage_ring_dict = load_storage_rings_yaml(self.storage_ring_url)
+        self.storage_ring_dict, self.storage_ring_url, self.storage_ring_failures = \
+            load_database(STORAGE_RING_DATABASE_FILENAME, self.current_data_source(), parse_storage_rings_yaml)
+
+    def set_data_source(self):
+        """Reload both databases and rebuild the two selection combo boxes."""
+        self.load_id_database()
+        self.load_storage_ring_database()
+
+        self.refresh_database_combos()
+        self.update_data_source_status()
+
+        # a source chosen by hand must report its failure instead of silently
+        # falling back; Auto already prints what it skipped
+        failures = (self.data_failures or []) + (self.storage_ring_failures or [])
+        if failures and self.current_data_source() != DATA_SOURCE_AUTO:
+            QMessageBox.warning(self, "Database not available",
+                                "Could not read the databases from %s:\n\n%s"
+                                % (self.current_data_source(), "\n".join(failures)),
+                                QMessageBox.StandardButton.Ok)
+
+        self.update()
+
+    def refresh_database_combos(self):
+        """Repopulate the device and storage ring combo boxes, keeping the selections."""
+        for combo, items, index in ((self.id_combo, self.get_id_list(),
+                                     self.get_id_index(self.ebs_id_name)),
+                                    (self.storage_ring_combo, self.get_storage_ring_list(),
+                                     self.get_storage_ring_index(self.storage_ring_name))):
+            combo.blockSignals(True)
+            combo.clear()
+            for item in items: combo.addItem(item)
+            combo.setCurrentIndex(index)
+            combo.blockSignals(False)
+
+        self.ebs_id_index = self.get_id_index(self.ebs_id_name)
+        self.storage_ring_index = self.get_storage_ring_index(self.storage_ring_name)
+
+        if self.current_id() is not None:
+            self.populate_gap_parametrization()
+            self.populate_magnetic_structure()
+
+    def update_data_source_status(self):
+        # the databases are loaded before the GUI exists, so this can be called early
+        if not hasattr(self, "data_source_label"): return
+
+        n_ids, n_rings = len(self.data_dict), len(self.storage_ring_dict)
+
+        text = "%d insertion devices from %s\n%d storage rings from %s" % (
+            n_ids, self.data_url, n_rings, self.storage_ring_url)
+        if self.data_failures or self.storage_ring_failures:
+            text += "\nSkipped: %s" % "; ".join(self.data_failures + self.storage_ring_failures)
+
+        self.data_source_label.setText(text)
 
 add_widget_parameters_to_module(__name__)
 
