@@ -3,6 +3,7 @@ import sys
 import numpy
 import scipy.constants as codata
 from urllib.request import urlopen
+from urllib.error import URLError, HTTPError
 
 from syned.storage_ring.magnetic_structures.undulator import Undulator
 from syned.storage_ring.magnetic_structures.wiggler import Wiggler
@@ -588,12 +589,32 @@ def read_data_file(source, filename):
     with urlopen(location, timeout=DATA_DOWNLOAD_TIMEOUT) as u: return u.read().decode('utf-8'), location
 
 
+def describe_data_failure(source, filename, error):
+    """One readable line instead of a urllib traceback."""
+    location = data_file_location(source, filename)
+
+    if isinstance(error, HTTPError):  return "%s returned HTTP %s" % (location, error.code)
+    if isinstance(error, URLError):   return "%s could not be reached" % location
+    if isinstance(error, OSError):    return "%s could not be read (%s)" % (location, error.strerror or error)
+
+    # a parse error can be many lines long: keep one line for the summary
+    first_line = str(error).split("\n")[0].strip()
+    if len(first_line) > 90: first_line = first_line[:87] + "..."
+
+    return "%s could not be used (%s)" % (location, first_line)
+
+
 def load_database(filename, source, parse):
-    """Load one yaml database. Returns (database, location used, list of failures)."""
+    """Load one yaml database.
+
+    Returns (database, location used, source used, list of short failure lines).
+    Network problems are expected here - the whole point of the fallback - so they
+    are reported as a single line, never as a traceback.
+    """
     try:
         import yaml  # noqa: F401  checked once here, the parsers assume it is there
     except ImportError:
-        return {}, "not available", ["PyYAML is not installed (pip install pyyaml)"]
+        return {}, "not available", None, ["PyYAML is not installed (pip install pyyaml)"]
 
     sources = DATA_SOURCE_PRIORITY if source == DATA_SOURCE_AUTO else [source]
 
@@ -603,15 +624,19 @@ def load_database(filename, source, parse):
             text, location = read_data_file(candidate, filename)
             database = parse(text, location)
             if len(database) > 0:
-                for failure in failures: print("Warning: %s" % failure)
-                return database, location, failures
-            failures.append("%s: no usable entry in %s" % (candidate, location))
+                if failures:
+                    print("%s: %s. Using %s instead." % (filename, "; ".join(failures), candidate))
+                return database, location, candidate, failures
+            failures.append("%s holds no usable entry" % location)
         except Exception as e:
-            failures.append("%s: %s" % (candidate, e))
+            failures.append(describe_data_failure(candidate, filename, e))
+            # a network or missing file is expected and already summarised; anything
+            # else means the file itself is broken, which is worth the full detail
+            if not isinstance(e, OSError): print("Detail for %s:\n%s" % (filename, e))
 
-    for failure in failures: print("Error: %s" % failure)
+    print("%s could not be read from any source: %s" % (filename, "; ".join(failures)))
 
-    return {}, "not available", failures
+    return {}, "not available", None, failures
 
 
 class OWEBS(OWWidget):
@@ -1854,11 +1879,11 @@ plot(gap_mm, p_dens_peak, title="Power density peak at screen vs Gap", xtitle="G
         return DATA_SOURCE_AUTO
 
     def load_id_database(self):
-        self.data_dict, self.data_url, self.data_failures = \
+        self.data_dict, self.data_url, self.data_source_used, self.data_failures = \
             load_database(ID_DATABASE_FILENAME, self.current_data_source(), parse_id_database_yaml)
 
     def load_storage_ring_database(self):
-        self.storage_ring_dict, self.storage_ring_url, self.storage_ring_failures = \
+        self.storage_ring_dict, self.storage_ring_url, self.storage_ring_source_used, self.storage_ring_failures = \
             load_database(STORAGE_RING_DATABASE_FILENAME, self.current_data_source(), parse_storage_rings_yaml)
 
     def set_data_source(self):
@@ -1871,10 +1896,10 @@ plot(gap_mm, p_dens_peak, title="Power density peak at screen vs Gap", xtitle="G
 
         # a source chosen by hand must report its failure instead of silently
         # falling back; Auto already prints what it skipped
-        failures = (self.data_failures or []) + (self.storage_ring_failures or [])
+        failures = self.unique_data_failures()
         if failures and self.current_data_source() != DATA_SOURCE_AUTO:
-            QMessageBox.warning(self, "Database not available",
-                                "Could not read the databases from %s:\n\n%s"
+            QMessageBox.warning(self, "Parameter files not available",
+                                "Could not read the parameter files from %s:\n\n%s"
                                 % (self.current_data_source(), "\n".join(failures)),
                                 QMessageBox.StandardButton.Ok)
 
@@ -1899,16 +1924,33 @@ plot(gap_mm, p_dens_peak, title="Power density peak at screen vs Gap", xtitle="G
             self.populate_gap_parametrization()
             self.populate_magnetic_structure()
 
+    def unique_data_failures(self):
+        """Both files usually fail on the same sources: report each reason once."""
+        failures = []
+        for failure in (self.data_failures or []) + (self.storage_ring_failures or []):
+            if failure not in failures: failures.append(failure)
+
+        return failures
+
+    def sources_not_reached(self):
+        """Names of the sources that were tried and did not work."""
+        used = [self.data_source_used, self.storage_ring_source_used]
+        tried = DATA_SOURCE_PRIORITY if self.current_data_source() == DATA_SOURCE_AUTO \
+            else [self.current_data_source()]
+
+        return [source for source in tried
+                if source not in used and any(data_file_location(source, "") in f
+                                              for f in self.unique_data_failures())]
+
     def update_data_source_status(self):
         # the databases are loaded before the GUI exists, so this can be called early
         if not hasattr(self, "data_source_label"): return
 
-        n_ids, n_rings = len(self.data_dict), len(self.storage_ring_dict)
+        text = "%d insertion devices  -  %d storage rings" % (len(self.data_dict), len(self.storage_ring_dict))
+        text += "\nSource: %s" % (self.data_source_used or "none, no parameters loaded")
 
-        text = "%d insertion devices from %s\n%d storage rings from %s" % (
-            n_ids, self.data_url, n_rings, self.storage_ring_url)
-        if self.data_failures or self.storage_ring_failures:
-            text += "\nSkipped: %s" % "; ".join(self.data_failures + self.storage_ring_failures)
+        not_reached = self.sources_not_reached()
+        if not_reached: text += "\nNot available: %s" % ", ".join(not_reached)
 
         self.data_source_label.setText(text)
 
